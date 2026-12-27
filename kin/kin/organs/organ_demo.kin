@@ -1,0 +1,80 @@
+# organ_demo.kin -- the ask -> parse -> verify -> judge pattern,
+# in one file. THE reference shape for model-using kin organs.
+#
+#   model proposes  [ask -- fast, sloppy, untrusted]
+#   kin disposes    [json_parse strict, mechanical gates,
+#                    Refusal-as-value -- slow, correct]
+#
+# run:  kin run organ_demo.kin          -> live model call
+#       kin run organ_demo.kin offline  -> canned path [testing]
+#
+# honest limits: kin has NO import system yet -- production
+# organs inline the kin_core fns they need or await a `use`
+# directive [filed as known gap]. this demo is self-contained.
+
+fn _verify_candidate(d) {
+  # mechanical gates on model output -- every check is a
+  # Refusal, never a silent pass
+  if (not is_dict(d)) { return err("shape", "candidate: not an object"); }
+  if (not has(d, "label")) { return err("shape", "candidate: no label"); }
+  if (not is_str(get(d, "label"))) {
+    return err("shape", "candidate: label not string");
+  }
+  if (not has(d, "confidence")) {
+    return err("shape", "candidate: no confidence");
+  }
+  let c = get(d, "confidence");
+  if (not is_num(c)) { return err("shape", "candidate: confidence not num"); }
+  if (c < 0.0 or c > 1.0) {
+    return err("range", "candidate: confidence out of [0,1]");
+  }
+  return d;
+}
+
+fn _judge(label, confidence) {
+  # the kin-side verdict: mechanical, no model involved.
+  # thresholds are the organ's declared policy -- change them,
+  # change the verdict; the model never gets to argue.
+  if (confidence >= 0.8) {
+    return {"verdict": "accept", "label": label,
+            "confidence": confidence};
+  }
+  if (confidence >= 0.5) {
+    return {"verdict": "review", "label": label,
+            "confidence": confidence};
+  }
+  return {"verdict": "reject", "label": label,
+          "confidence": confidence};
+}
+
+fn main(args) {
+  let offline = contains(args, "offline");
+  let prompt = "Classify this text as JSON {\"label\":"
+               + " <topic>, \"confidence\": <0.0-1.0>}. Text: "
+               + "'the committee voted 7-2 to fund the bridge'";
+  let raw = "";
+  if (offline) {
+    # canned path -- lets the whole verify/judge pipeline run
+    # without a 10-minute model call [fail-closed demo]
+    raw = "{\"label\": \"civic\", \"confidence\": 0.91}";
+  } else {
+    raw = ask(prompt, null, 200);
+    if (is_err(raw)) {
+      return {"error": reason(raw), "stage": "ask"};
+    }
+  }
+  let d = json_parse(raw);
+  if (is_err(d)) {
+    return {"error": reason(d), "stage": "parse",
+            "raw": raw};
+  }
+  let ok = _verify_candidate(d);
+  if (is_err(ok)) {
+    return {"error": reason(ok), "stage": "verify",
+            "raw": raw};
+  }
+  let j = _judge(get(ok, "label"), get(ok, "confidence"));
+  return {"pipeline": "ask->parse->verify->judge",
+          "judged": j,
+          "model_raw_len": len(raw)};
+}
