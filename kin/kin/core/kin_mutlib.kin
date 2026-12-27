@@ -1,0 +1,130 @@
+# kin_mutlib.kin -- shared mutation-landscape helpers
+# [fn lib, no top-level stmts -- `use` imports fns only].
+# consumers:
+#   use "../core/kin_mutlib.kin";   [from organs/]
+# extracted from kin_mutagen v2 2026-12-26 so
+# kin_survivor_probe shares parent/input discovery
+# and the abi runner without duplicating [kin_use_audit
+# doctrine: one module owns it].
+
+fn _occurrences(src, needle) {
+  let pos = [];
+  let p = 0;
+  let L = len(needle);
+  for (i in range(100000)) {
+    let j = find(src, needle, p);
+    if (j < 0) { break; }
+    push(pos, j);
+    p = j + L;
+  }
+  return pos;
+}
+
+fn _is_digit(c) {
+  return c >= "0" and c <= "9";
+}
+
+fn _is_identc(c) {
+  return (c >= "a" and c <= "z")
+         or (c >= "A" and c <= "Z")
+         or c == "_" or _is_digit(c);
+}
+
+fn _is_space(c) {
+  return c == " " or c == "\t" or c == "\n" or c == "\r";
+}
+
+fn _scan(src, p, kind) {
+  # advance p while src[p] matches kind; return first
+  # non-matching pos. kind: 0=digits 1=ident/dot/digit/quote
+  # 2=non-quote 3=space. kin has no while -- for+break.
+  let n = len(src);
+  for (k in range(n)) {
+    if (p >= n) { break; }
+    let c = src[p];
+    let ok = false;
+    if (kind == 0) { ok = _is_digit(c); }
+    else if (kind == 1) {
+      ok = _is_identc(c) or c == "." or c == "\"";
+    } else if (kind == 2) { ok = c != "\""; }
+    else if (kind == 3) { ok = _is_space(c); }
+    if (not ok) { break; }
+    p = p + 1;
+  }
+  return p;
+}
+
+fn _kin_dir(parent) {
+  # strip trailing /impl.kin -> .../kin
+  return slice(parent, 0, len(parent) - 9);
+}
+
+fn _base_name(parent) {
+  # last path segment before /kin/impl.kin
+  let d = slice(parent, 0, len(parent) - 13);
+  let bi = 0;
+  for (i in range(len(d))) {
+    if (d[i] == "/") { bi = i + 1; }
+  }
+  return slice(d, bi, len(d));
+}
+
+fn _collect_inputs(parent, cap) {
+  # inputs = kin_dir/cases.json 'in' fields +
+  # kin_dir/cov_cases.json values +
+  # staging/kin_mutagen/<name>_cases.json 'in' fields.
+  # dedup on the raw input string.
+  let kdir = _kin_dir(parent);
+  let name = _base_name(parent);
+  let inputs = [];
+  let seen = {};
+  let sources = [kdir + "/cases.json",
+                 kdir + "/cov_cases.json",
+                 "staging/kin_mutagen/" + name + "_cases.json"];
+  for (si in range(len(sources))) {
+    let raw = load(sources[si]);
+    if (is_err(raw)) { continue; }
+    let j = json_parse(raw);
+    if (is_err(j)) { continue; }
+    let cs = get(j, "cases");
+    if (is_list(cs)) {
+      for (c in cs) {
+        let inp = get(c, "in");
+        if (is_str(inp) and not has(seen, inp)) {
+          set(seen, inp, 1); push(inputs, inp);
+        }
+        if (len(inputs) >= cap) { return inputs; }
+      }
+    } else if (is_dict(j)) {
+      for (k in j) {
+        let inp = get(j, k);
+        if (is_str(inp) and not has(seen, inp)) {
+          set(seen, inp, 1); push(inputs, inp);
+        }
+        if (len(inputs) >= cap) { return inputs; }
+      }
+    }
+  }
+  return inputs;
+}
+
+fn _abi_out(path, input) {
+  # subprocess abi -> parsed json value, or sentinel
+  # strings for the failure modes [hang-guarded 30s].
+  let r = core_run("./kin/kin", input, 30, ["abi", path]);
+  if (is_err(r)) { return "__RUN_ERR__"; }
+  let o = str(get(r, "out"));
+  let pj = json_parse(o);
+  if (is_err(pj)) { return "__OUT_ERR__"; }
+  return pj;
+}
+
+fn _parent_outputs(parent, inputs) {
+  # differential reference: run PARENT kernel once per
+  # input. parallel to inputs.
+  let outs = [];
+  for (i in range(len(inputs))) {
+    push(outs, _abi_out(parent, inputs[i]));
+  }
+  return outs;
+}

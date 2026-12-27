@@ -1,0 +1,33 @@
+HOW TO PUT KIN ON GITHUB -- 3 steps, ~2 minutes
+================================================
+
+The repo is ready: ~/Downloads/kin has all 12 commits
+(full kin: interpreter, spec, engine, docs, organs).
+GitHub just needs you to log in once.
+
+STEP 1 -- make a token (one time):
+  1. go to https://github.com/settings/tokens
+  2. "Generate new token (classic)"
+  3. note: anything, e.g. "kin-push"
+  4. check the "repo" box, generate
+  5. COPY the token (starts with ghp_...)
+
+STEP 2 -- run the push script in a terminal:
+  ~/Downloads/kin/push-github.sh
+
+  it will ask:
+    Username: Poehl60
+    Password: <paste the ghp_ token>   <- NOT your
+                                        GitHub password
+
+STEP 3 -- check:
+  https://github.com/Poehl60/Kin-langauge
+  should show 12 commits, latest "doctrine: kin
+  standard floor..."
+
+If the script can't run, the manual commands are:
+  cd ~/Downloads/kin
+  git push -u origin master:main --force
+
+After it works, you can delete this file and
+push-github.sh -- they're helpers, not repo files.

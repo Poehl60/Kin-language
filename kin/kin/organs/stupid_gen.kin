@@ -1,0 +1,200 @@
+# stupid_gen.kin -- adversarial-input fuzzer for kin organs
+# [2026-12-26]. the parametric complement to stupid_probe's
+# frozen 47 cases: CATEGORY x MAGNITUDE x GRAMMAR cross-
+# product -- a bigger stupid range by construction.
+#
+# mechanism: generate stupid inputs -> core_run('./kin',
+# input, ['abi', impl]) -> classify stdout:
+#   REFUSAL   {"error":...}        expected for stupid
+#   ACCEPT    valid JSON, no error  fine unless impl lied
+#   CRASH     rc!=0 / traceback    SUSPECT
+#   NONJSON   stdout unparseable    SUSPECT
+#   TIMEOUT   core_run refused      SUSPECT
+#   EMPTY-OUT no stdout              SUSPECT
+# SUSPECT count = the impl's silent-corruption surface,
+# measured not assumed.
+#
+# categories: EMPTY SHAPE TYPE RANGE STRUCTURE JSON
+# ADVERSARIAL -- generic text surgery, grammar-agnostic;
+# kernels with exotic grammars still get boundary cases.
+#
+# run from PROJECT ROOT:
+#   ./kin run organs/stupid_gen.kin                       # all impls
+#   ./kin run organs/stupid_gen.kin staging/lang_ab/fault_stats/kin/impl.kin
+#   ./kin run organs/stupid_gen.kin "staging/lang_ab/*/kin/impl.kin" out.jsonl
+# rows -> stupid_rows.jsonl [one summary row per impl].
+
+use "../core/kin_util.kin";
+
+fn _nums() {
+  # shared numeric-token pool across categories
+  return ["0", "-0", "1", "-1", "0.5", "-0.5", "1e-308",
+          "1e308", "-1e308", "1e999", "NaN", "inf",
+          "-inf", "1.7976931348623157e308"];
+}
+
+fn _gen_empty() {
+  return ["", " ", "  ", "\n", "\n\n\n", "\t",
+          "0", "\x00"];
+}
+
+fn _gen_shape() {
+  # comma-numeric grammar boundary: counts, empties,
+  # separators -- the most common organ input shape
+  let out = ["1", "1,2", "1,2,3,4,5,6,7,8,9,10,11,12",
+             "1,2,3,4,5,6,7,8,9,10,11,12,13",
+             "1,", ",1", "1,,2", "1,,,2", ",", ",,",
+             "1 2 3", "1;2;3", "1\t2\t3"];
+  # 1000-element line -- count stress
+  let big = "";
+  for (i in range(1000)) {
+    if (i > 0) { big = big + ","; }
+    big = big + "1";
+  }
+  push(out, big);
+  return out;
+}
+
+fn _gen_type() {
+  let out = ["a,b,c", "one,two,three", "true,false,true",
+             "null,null", "1,two,3", "1.5,abc,-2",
+             "{}", "[]", "{\"a\":1}", "[1,2,3]",
+             "0x10,0x20", "1_000,2_000", "  1  ,  2  ",
+             "1e,2e,3e", ".5,.5,.5", "1.,2.,3."];
+  for (n in _nums()) { push(out, n + "," + n); }
+  return out;
+}
+
+fn _gen_range() {
+  let out = [];
+  for (n in _nums()) { push(out, n); push(out, n + "," + n + "," + n); }
+  # magnitude sweep on a benign base
+  for (e in ["1e-300", "1e-100", "1e-10", "1e10", "1e100",
+             "1e300"]) {
+    push(out, e + "," + e);
+    push(out, "1," + e);
+  }
+  return out;
+}
+
+fn _gen_structure() {
+  let nul = "";
+  let nc = chr(0);
+  if (not is_err(nc)) { nul = nc; }
+  let uni = "héllo,wörld,☃";
+  let longline = "";
+  for (i in range(5000)) { longline = longline + "x"; }
+  return ["\"unclosed", "'unclosed", "{[}]", "((()))",
+          nul + ",1,2", "1" + nul + ",2",
+          uni, uni + ",tail", longline,
+          "a\nb\nc", "line1\nline2\n", "  leading,trailing  ",
+          "\\n\\t\\\"escapes\\\""];
+}
+
+fn _gen_json() {
+  return ["{}", "[]", "{", "[", "{\"a\"", "{\"a\":",
+          "{\"a\":1", "{\"a\":1,}", "{\"a\":NaN}",
+          "{\"a\":Infinity}", "{\"a\":-Infinity}",
+          "{\"a\":1,\"a\":2}", "{\"a\":1e999}",
+          "{\"a\":\"\\ud800\"}", "null", "true", "42",
+          "\"str\"", "[1,2,", "{\"a\":[1,2,{}]}",
+          "{\"a\":1} trailing", "  {\"a\":1}  ",
+          "{\"nested\":{\"deep\":{\"x\":[1,{\"y\":2}]}}}"];
+}
+
+fn _gen_adversarial() {
+  let kw = "fn kernel(text) { return {}; }";
+  let fmt = "%s%s%s%n%x";
+  let rep = "";
+  for (i in range(200)) { rep = rep + "ab,"; }
+  return [kw, fmt, rep, "../../etc/passwd",
+          "'; DROP TABLE--", "{{7*7}}", "${HOME}",
+          "<script>alert(1)</script>",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "\u202e reversed", "ǄUNGǄ", "𝕏𝕐ℤ",
+          "line1\r\nline2\r\n", "tab\there"];
+}
+
+fn _all_cases() {
+  let out = [];
+  for (x in _gen_empty())      { push(out, ["EMPTY", x]); }
+  for (x in _gen_shape())      { push(out, ["SHAPE", x]); }
+  for (x in _gen_type())       { push(out, ["TYPE", x]); }
+  for (x in _gen_range())      { push(out, ["RANGE", x]); }
+  for (x in _gen_structure())  { push(out, ["STRUCTURE", x]); }
+  for (x in _gen_json())       { push(out, ["JSON", x]); }
+  for (x in _gen_adversarial()){ push(out, ["ADVERSARIAL", x]); }
+  return out;
+}
+
+fn _classify(res) {
+  # res = core_run result DICT [Refusals cannot be passed
+  # as args -- the sticky gate propagates them before the
+  # call; err handling lives in main]
+  if (get(res, "rc") != 0) { return "CRASH"; }
+  let out = get(res, "out");
+  if (len(strip(out)) == 0) { return "EMPTY-OUT"; }
+  let p = json_parse(out);
+  if (is_err(p)) { return "NONJSON"; }
+  if (is_dict(p) and has(p, "error")) { return "REFUSAL"; }
+  return "ACCEPT";
+}
+
+fn main(args) {
+  let pattern = _arg(args, 0, "staging/lang_ab/*/kin/impl.kin");
+  let out = _arg(args, 1, "stupid_rows.jsonl");
+  let files = core_glob(pattern);
+  if (is_err(files)) { return {"error": reason(files)}; }
+  let cases = _all_cases();
+  let n_impl = 0;
+  for (impl in files) {
+    let counts = {"REFUSAL": 0, "ACCEPT": 0, "CRASH": 0,
+                  "NONJSON": 0, "TIMEOUT": 0, "EMPTY-OUT": 0,
+                  "RUNERR": 0};
+    let suspects = [];
+    for (c in cases) {
+      let cat = c[0];
+      let inp = c[1];
+      let res = core_run("kin/kin", inp, 20,
+                         ["abi", impl]);
+      # sticky-gate lesson [first run, all-zero census]:
+      # a Refusal arg propagates THROUGH the callee --
+      # is_err must gate BEFORE _classify(res), not inside
+      let cls = "RUNERR";
+      if (is_err(res)) {
+        if (contains(reason(res), "timeout")) {
+          cls = "TIMEOUT";
+        }
+      } else {
+        cls = _classify(res);
+      }
+      if (has(counts, cls)) {
+        set(counts, cls, get(counts, cls) + 1);
+      }
+      if (cls == "CRASH" or cls == "NONJSON"
+          or cls == "TIMEOUT" or cls == "EMPTY-OUT") {
+        if (len(suspects) < 12) {
+          let snip = slice(inp, 0, 40);
+          push(suspects, cat + ":" + cls + ":" + snip);
+        }
+      }
+    }
+    let n_suspect = get(counts, "CRASH") + get(counts, "NONJSON")
+                    + get(counts, "TIMEOUT") + get(counts, "EMPTY-OUT");
+    let verdict = "STUPID-SUSPECT";
+    if (n_suspect == 0) { verdict = "STUPID-CLEAN"; }
+    let orow = {"t": core_now(), "verdict": verdict,
+                "impl": impl, "n_cases": len(cases),
+                "by_class": counts, "suspects": suspects,
+                "family": "kin-stupid",
+                "index": {"context": "kin-stupid",
+                          "scale": "parametric-range",
+                          "objective": "silent-corruption-surface"}};
+    let er = core_emit_row(out, orow);
+    if (is_err(er)) { return {"error": reason(er)}; }
+    n_impl = n_impl + 1;
+    print(impl + " -> " + verdict + " suspects=" + str(n_suspect));
+  }
+  return {"impls": n_impl, "cases_per_impl": len(cases),
+          "out": out};
+}
