@@ -1,0 +1,32 @@
+# engine_demo.kin -- core_* builtin demo [toy engine]
+# kernel() receives RAW stdin text; json_parse it yourself.
+# run: PYTHONPATH=engine python3 kin/kin_lang.py abi \
+#        examples/engine_demo.kin <<'EOF'
+#      {"returns": [0.01,-0.02,0.03,0.015,-0.01,0.025]}
+#      EOF
+
+fn kernel(raw) {
+  let input = json_parse(raw);
+  let rets = get(input, "returns", []);
+  let vol = core_causal_std(rets, 4, 2);
+  let trend = core_causal_ma(rets, 3);
+  let counts = {"a": 50, "b": 30, "c": 15, "d": 5};
+  let conc = core_gini(counts);
+  let top2 = core_topk_share(counts, 2);
+  let need = core_min_k_share(counts, 0.9);
+  let fit = core_chi2({"a": 40, "b": 30, "c": 30});
+  let zeta = core_zeta_unfold([1, 2, 3]);
+  return {
+    "sharpe": core_sharpe(rets, 12),
+    "vol_tail": slice(vol, len(vol) - 2, len(vol)),
+    "trend_tail": slice(trend, len(trend) - 2, len(trend)),
+    "gini": conc,
+    "top2_share": top2,
+    "min_k_90": need,
+    "chi2": fit[0],
+    "chi2_p": fit[1],
+    "chi2_dof": fit[2],
+    "zeta_is_err": is_err(zeta),
+    "zeta_reason": reason(zeta)
+  };
+}

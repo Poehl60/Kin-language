@@ -1,0 +1,295 @@
+KIN SPEC v1.0 -- RATIFIED [2026-12-26]
+=====================================
+status: RATIFIED. paired authoritative sources:
+  kin/kin_lang.py   [interpreter -- semantics truth]
+  kin/KIN_SPEC.txt  [this file -- contract truth]
+changes require: interpreter edit + spec edit in the
+same commit + all estate .kin check-clean + kin_props
+GREEN [versioning rule section 7].
+
+0. DESIGN DOCTRINE [analyst 2026-12-27]
+----------------
+kin is the hyper-specific, slow-and-very-correct
+standard. syntax names semantics exactly; every
+construct is auditable. kin can express anything as
+a function -- expressiveness is not the constraint,
+the standard is. fast implementations are permitted
+anywhere but must TERMINATE in the kin standard
+checking them: speed earns its place only under
+standard audit; a fast thing the standard cannot
+check is a proposal, not a capability.
+
+1. PROGRAM SHAPE
+----------------
+file    ::= directive* (fn_def | top_stmt)* EOF
+directive ::= 'use "path.kin";'   [top-of-file only,
+           before any code; comments/blanks may precede]
+fn_def  ::= 'fn' IDENT '(' params? ')' block
+params  ::= param (',' param)* [',' '*' IDENT]? 
+           [default args param '=' expr -- defaults
+           eval in GLOBAL env at call time when arg
+           missing; non-default param may not follow
+           a default; trailing *IDENT collects extra
+           args into a list]
+block   ::= '{' stmt* '}'
+stmt    ::= 'let' IDENT '=' expr ';'
+          | IDENT '=' expr ';'
+          | IDENT ('+'|'-'|'*'|'/'|'%'|'//') '=' expr ';'
+          | IDENT ('[' expr ']')+ ('=' | op '=') expr ';'
+             [index-target assign -- mutates the
+             container in place; dict keys must be
+             strings, list indices int-bounded;
+             no path creation, str immutable]
+          | expr ';'
+          | 'return' expr ';'
+          | 'if' '(' expr ')' block ('elif' '(' expr ')'
+             block)* ('else' block)?
+          | 'for' '(' IDENT 'in' expr ')' block
+          | 'while' '(' expr ',' expr ')' block
+             [bounded loop -- limit MANDATORY,
+             evaluated once; exceeding -> Refusal
+             'while-limit exceeded', never a hang]
+          | 'break' ';' | 'continue' ';'
+top_stmt::= same stmt forms; executes into GLOBAL env
+          at load [see note below]
+expr    ::= orx ['?' expr ':' expr]   [ternary --
+           lazy branches, cond Refusal propagates]
+           assignment is statement-level only; NO
+           nested assignment.
+postfix ::= expr '(' args? ')'        [call]
+          | expr '[' expr ']'         [index]
+          | expr '[' expr? ':' expr? (':' expr?)? ']'
+             [slice -- str/list only; open bounds
+             x[a:] x[:b] x[:] allowed; optional
+             step x[a:b:c] incl x[::-1]]
+          | expr '.' IDENT '(' args? ')' [method-call
+             sugar -> BUILTIN name(obj, args);
+             builtin names ONLY -- user fns stay
+             named-call; unknown method -> Refusal;
+             bare x.name is a parse error]
+          | expr '.'                  [none -- no
+             member access; use get/has on dicts]
+cmp     ::= add (('=='|'!='|'<'|'<='|'>'|'>=') add
+           | 'in' add | 'not' 'in' add)*
+           [membership: v in coll / v not in coll --
+           dict->keys, str->substring, list->element]
+escapes ::= \n \t \r \0 \b \f \" \'
+           \\ \uXXXX  [unknown escapes keep
+           the backslash]
+strings ::= '"' ... '"'               [literal --
+           braces are literal text]
+          | 'f"' ... '"'              [f-string --
+           {expr} interpolates, eval'd in current
+           env, Refusal propagates; {{ }} literal
+           braces; expr segments cannot contain
+           unescaped '"' at top level [\" works]
+dicts   ::= '{' (literal-key ':' expr)? ... '}'
+           [literal keys: str | num | true | false
+           | null -- TYPED keys, never coerced;
+           serialization boundaries to_json /
+           core_emit_row / core_append_jsonl REFUSE
+           non-str keys loudly -- JSON has no typed
+           keys. in-memory ops (get/has/index/
+           set/index-assign) accept the full typed
+           domain]
+builtins:: items(d) -> [[k,v],...] pairs; repr(x) ->
+           float-faithful label [repr(0.0)='0.0' where
+           str(0.0)='0']
+and/or return OPERAND values [python semantics --
+was already true since v1.0].
+
+TOP-LEVEL LET [clarified v1.0]: top-level stmts
+execute into the program's global env and ARE
+runtime-legal, but `kin check` lint scope does not
+track top-level bindings -- reads of top-level lets
+inside fns lint as 'undefined'. RULE: constants used
+inside fns belong INSIDE the fn [or in a `use`d lib
+fn]. top-level lets are for program-mode side effects
+only. lint may warn; runtime is truth.
+
+2. VALUES
+---------
+int, float, string, bool, null, list, dict,
+kin-fn. JSON-native.
+
+lists/dicts are PYTHON OBJECTS: push/set/del mutate
+in place; call args ALIAS caller values -- 'pure' is
+procedural not referential. copy before mutating a
+borrowed structure.
+
+non-finite floats are UNREPRESENTABLE: every math
+builtin refuses them; json_parse rejects
+NaN/Infinity literals.
+
+kin-fn values: a bare fn name in value position
+evaluates to a callable (<kin fn name>). fns may be
+let-bound, passed as args, returned, stored in
+dicts, invoked by name f(x), by alias g(x), by
+call-expression d["cb"](x) / pick(1)(5) / f(x)(y).
+calling a non-callable value -> Refusal
+'not callable'. fn values in to_json render
+"<fn name>". recursion depth cap 2000 -> Refusal
+'recursion-limit'. fn values compare by identity.
+
+3. REFUSAL ALGEBRA [the correctness core]
+------------------------------------------
+Refusal is a VALUE and an exception internally.
+  err(msg)               -> Refusal{reason=msg,code=null}
+  err(code, detail)      -> Refusal{reason="code: detail",
+                            code=code}   [structured v0.1+]
+  is_err(v) reason(v) err_code(v) to_json(v)
+                          [_INSPECT set -- the ONLY calls
+                          allowed to receive a Refusal
+                          arg; every other call PROPAGATES
+                          a Refusal arg instead of
+                          executing -- the sticky gate]
+  expr-stmt ';' propagates Refusal results [no silent
+                          discard since 2026-12-26]
+  builtin fault -> Refusal value, never exception to
+                          organ code
+  Refusal survives to_json as {"error": reason}.
+  internal interpreter Refusals carry code=None;
+  typed codes are opt-in organ-author discipline.
+
+4. MODULES [`use`]
+------------------
+use "path" resolves file-dir-relative then
+cwd-relative, before any other code. imported fns
+merge FLAT into the importer; name collision ->
+load Refusal; circular import -> Refusal; imported
+top-level stmts do NOT execute [fn-only libs].
+NO namespacing [flat merge only -- v1.0 status].
+
+5. BUILTINS [complete census v1.0]
+----------------------------------
+collections : len str num int float floor ceil abs
+  min max sum sort range push pop keys values has
+  get set del join split strip lower upper replace
+  starts ends contains find slice ord chr utf8
+  is_num is_str is_list is_dict is_null is_bool
+  is_err err err_code reason json to_json type
+  assert(cond[,msg]) -> True | Refusal('assert: msg')
+  NOTE get(d,k[,default]) -- 3-arg form returns
+  default on missing key AND on non-dict d.
+text/re    : re_search re_findall re_replace
+bitwise    : xor band bor bnot shl shr
+io/print   : print trace load save ask
+  load(path)->str [raw text, NOT parsed json --
+  json_parse it yourself]; save(path,text)->bytes
+math        : sqrt exp ln log10 pow lgamma gamma
+  is_finite round
+json        : json_parse [rejects NaN/Infinity]
+engines     : core_* named builtins ONLY [generic
+  core_call rejected -- unauditable]. data-only
+  bridge to math_engine; see AGENTS.md.
+  census: core_sharpe core_causal_ma core_causal_std
+  core_zeta_unfold core_gini core_topk_share
+  core_min_k_share core_chi2 core_sha256
+  core_tail_jsonl core_now core_emit_row
+  core_scan_named_verdicts core_window_verdicts
+  core_entrypoint_map core_lane_ledgers core_listdir
+  core_npz_params core_glob core_walk core_makedirs
+  core_append_jsonl core_dedupe_already
+  core_dedupe_record core_dedupe_emit
+  core_ledger_cost core_pinned_version
+  core_count_substr core_ledger_fresh
+  items repr core_run
+  [core_run(bin,input,timeout,argv?) -- argv added
+  2026-12-26 for self-testing; each builtin is a
+  named inspectable edge, additions are MINOR]
+
+6. ENTRIES
+----------
+fn kernel(text)  -> organ ABI [lang_ab contract]
+fn main(args)    -> CLI program mode
+`kin run f.kin [args]` | `kin abi f.kin < in` |
+`kin check f.kin` | `kin bench f.kin casedir`
+
+CLI: kin/kin run|abi|check|bench. `kin check` is
+the static gate: problems = errors [undefined
+call/var, parse]; warnings = soft flags
+[fallible-call uninspected, discarded results,
+ask()-organ determinism scope]. warnings do not
+fail the check.
+
+7. VERSIONING RULE
+------------------
+semver-ish: MAJOR = value model / Refusal algebra /
+ABI breaks; MINOR = new builtins, new stmt forms,
+use-semantics extensions, new core_* edges;
+PATCH = interpreter bug fixes with identical
+observable behavior.
+any MINOR+ change must keep all estate .kin files
+check-clean + kin_props GREEN [verified live:
+first-class fns + 3 yield_monitor builtins landed
+under this rule 2026-12-26].
+
+8. LINT CONTRACT [what `kin check` guarantees]
+----------------------------------------------
+problems (exit 1): parse failure; call/var read of
+undefined name within fn scope; arity mismatches
+statically visible.
+warnings (exit 0): fallible builtin result never
+inspected via is_err/reason [refusal-laundering
+shape]; call result discarded as expr-stmt where
+the fn is not in DISCARD_OK [print trace push pop
+set del assert]; any fn calling ask() [determinism scope
+limited to ask-free organs].
+
+CHANGELOG
+---------
+v1.0 2026-12-26 ratified: use directive, first-class
+  fns, callv grammar, core_* census, get 3-arg, lint
+  contract, top-level-let rule.
+MINOR 2026-12-27: compound assign [IDENT op= expr],
+  slice syntax x[a:b], assert builtin. verified:
+  estate .kin check-clean + kin_props 10/10 GREEN.
+MINOR 2026-12-27b: core_walk [recursive file+size
+  census], core_makedirs, core_append_jsonl [raw
+  JSONL append, no schema gate -- pre-gate ledger
+  contracts]. verified via tool_census + plan_forge
+  shadow ports.
+MINOR 2026-12-27c: core_dedupe_already/record/emit
+  [pattern-16 dedupe + heartbeat over shared
+  .dedupe_state.json; explicit key + code_path so
+  kin organs hash .kin source under *_kin
+  namespace -- never shares code-hash basis with
+  python]. verified via estate_mind_kin paired
+  shadow, mind blocks field-identical.
+MINOR 2026-12-27d: core_ledger_cost(path,
+  tail_n, sample_n) -> {bytes, rows, tail_bytes,
+  parse_ms} -- raw per-ledger consumer-cost
+  facts; thresholds stay kin-side. verified via
+  scan_cost_kin shadow, top_tail identical.
+MINOR 2026-12-27e: core_pinned_version() ->
+  'mc-<sha256(mathcore.py)[:12]>' -- identical
+  formula to ledger._core_version. verified
+  via provenance_dag_kin shadow, pinned stamp
+  + all census fields MATCH.
+MINOR 2026-12-27f: core_count_substr(path,
+  needle) -> literal occurrence count;
+  core_ledger_fresh(path,max_age_h=96) -> bool
+  mtime gate identical to lane_registry.
+  ledger_fresh. verified via goal_deck_kin
+  shadow, all 6 goal fields MATCH.
+MINOR 2026-12-27g: index-target assign
+  x[i][j] = e / op= e; membership infix
+  v in coll / v not in coll; ternary
+  c ? a : b; elif; slice step x[a:b:c];
+  escapes \uXXXX \r \0 \b \f; items(d)
+  pairs; repr() float-faithful labels.
+  and/or already returned operand values.
+  verified: all estate .kin check-clean +
+  kin_props 10/10 GREEN + feature probe.
+MINOR 2026-12-27h: while(cond,limit){} bounded
+  loop [mandatory limit, exceeding -> Refusal];
+  default args fn f(a,b=expr) + variadic
+  fn f(a,*rest); dict typed literal keys
+  [str/num/bool/null] with strict emit
+  boundary [to_json/emit_row/append_jsonl refuse
+  non-str keys]; method-call sugar x.name(args)
+  -> builtin only; f"..." string interpolation
+  [opt-in prefix -- plain "..." stays literal,
+  zero breakage]. verified: all estate .kin
+  check-clean + kin_props 10/10 GREEN +
+  feature probe.
