@@ -1,0 +1,447 @@
+# kin_mutagen.kin -- mechanical kin-gen organ [gen_by=kin
+# mechanical path 2026-12-26; v2 multi-parent 2026-12-26].
+#
+# function: PROPOSE -> GATE -> LEDGER, no model. takes GREEN
+# .kin impls, enumerates systematic mutants across FOUR
+# classes [op-swap, const-jitter, return-swap, use-swap],
+# pre-filters comment/whitespace-equivalent mutants, gates
+# each through in-process `core_kin_check` + differential
+# `kin abi` battery vs the PARENT's own outputs, ledgers
+# the landscape. survivors are copied to a queue dir --
+# a surviving mutant is a test-gap witness, never an
+# admission.
+#
+# args: [impl_path]
+#   impl_path  optional single parent; default = estate
+#              census of staging/*/kin/impl.kin +
+#              staging/*/*/kin/impl.kin
+#
+# out:   kin_mutagen_rows.jsonl  [MUTANT-* per mutant,
+#        MUTAGEN-SUMMARY per parent]
+# state: kin_mutagen_state.json  [done mutant sigs keyed
+#        on parent+parentsha+cls+pos -- parent edits
+#        re-open the landscape]
+# queue: staging/kin_mutagen/survivors/  [surviving mutant
+#        sources -- input to future test-authoring]
+#
+# bounds: cap 40 mutants/run estate-wide [per-parent quota
+# then leftover fill], inputs cap 4/parent [cases.json 'in'
+# fields + cov_cases.json values], all scans deterministic
+# [no RNG]. abi stays a subprocess [30s timeout -- in-process
+# exec would have no hang guard]; check is in-process via
+# core_kin_check. EQUIVALENT-SUSPECT bound: '#' inside a
+# string literal can truncate a comment-strip early --
+# rare false-equiv, ledgered not hidden. float literals
+# and negative returns are not mutated [v2 scope].
+# evidence organ: mutants are CANDIDATES, the battery
+# judges; a surviving mutant is a redundancy/test-gap
+# finding, never an admission.
+
+use "../core/kin_util.kin";
+use "../core/kin_mutlib.kin";
+
+
+
+
+
+
+# ---- mutation classes -----------------------------------
+
+fn _sites_op(src, cap) {
+  let OPS = [" + ", " - ", " * ", " / ", " == ", " != ",
+             " <= ", ">= ", " < ", " > ", " % ",
+             " and ", " or "];
+  let ALTS = [" - ", " + ", " / ", " * ", " != ", " == ",
+              ">= ", " <= ", " > ", " < ", " + ",
+              " or ", " and "];
+  let sites = [];
+  for (oi in range(len(OPS))) {
+    let op = OPS[oi];
+    let poss = _occurrences(src, op);
+    for (pi in range(len(poss))) {
+      push(sites, {"cls": "op", "pos": poss[pi],
+                   "old": op, "new": ALTS[oi]});
+      if (len(sites) >= cap) { return sites; }
+    }
+  }
+  return sites;
+}
+
+fn _sites_const(src, cap) {
+  # integer literals -> n+1. floats [digit.digit], hex
+  # [0x..], ident-suffixed [1e5] all skipped via lookahead.
+  let sites = [];
+  let n = len(src);
+  for (i in range(n)) {
+    if (not _is_digit(src[i])) { continue; }
+    if (i > 0) {
+      let pc = src[i - 1];
+      if (_is_identc(pc) or pc == ".") { continue; }
+    }
+    let j = _scan(src, i, 0);
+    if (j < n and src[j] == "."
+        and j + 1 < n and _is_digit(src[j + 1])) {
+      continue;
+    }
+    if (j < n and _is_identc(src[j])) { continue; }
+    let tok = slice(src, i, j);
+    push(sites, {"cls": "const", "pos": i, "old": tok,
+                 "new": str(int(tok) + 1)});
+    if (len(sites) >= cap) { return sites; }
+  }
+  return sites;
+}
+
+fn _sites_ret(src, cap) {
+  # 'return <num|true|false>' -> literal bumped/swapped.
+  # bound: negative returns [-5] unmutated [token scan
+  # starts after spaces; '-' not in token charset].
+  let sites = [];
+  let poss = _occurrences(src, "return ");
+  let n = len(src);
+  for (pi in range(len(poss))) {
+    let p = _scan(src, poss[pi] + 7, 3);
+    let j = _scan(src, p, 1);
+    let tok = slice(src, p, j);
+    let alt = "";
+    if (tok == "true") { alt = "false"; }
+    else if (tok == "false") { alt = "true"; }
+    else {
+      let isnum = len(tok) > 0;
+      let hasdig = false;
+      for (k in range(len(tok))) {
+        if (_is_digit(tok[k])) { hasdig = true; }
+        if (not (_is_digit(tok[k]) or tok[k] == ".")) {
+          isnum = false;
+        }
+      }
+      if (isnum and hasdig) {
+        alt = str(int(float(tok)) + 1);
+      }
+    }
+    if (len(alt) > 0) {
+      push(sites, {"cls": "ret", "pos": p, "old": tok,
+                   "new": alt});
+      if (len(sites) >= cap) { return sites; }
+    }
+  }
+  return sites;
+}
+
+fn _sites_use(src, cap) {
+  # use-path swap: cycle each use target to the next
+  # use path in the file [last wraps to first; single-use
+  # files get ../core/kin_util.kin].
+  let paths = [];
+  let poss = _occurrences(src, "use \"");
+  let n = len(src);
+  for (pi in range(len(poss))) {
+    let p = poss[pi] + 5;
+    let j = _scan(src, p, 2);
+    push(paths, slice(src, p, j));
+  }
+  let sites = [];
+  for (pi in range(len(poss))) {
+    let p = poss[pi] + 5;
+    let j = _scan(src, p, 2);
+    let cur = slice(src, p, j);
+    let alt = "../core/kin_util.kin";
+    if (len(paths) > 1) {
+      alt = paths[(pi + 1) % len(paths)];
+    }
+    if (alt != cur) {
+      push(sites, {"cls": "use", "pos": p, "old": cur,
+                   "new": alt});
+      if (len(sites) >= cap) { return sites; }
+    }
+  }
+  return sites;
+}
+
+fn _sites_all(src, cap) {
+  # round-robin merge across classes so enumeration spends
+  # on landscape diversity, not first-class-exhaustion.
+  let lists = [_sites_op(src, cap), _sites_const(src, cap),
+               _sites_ret(src, cap), _sites_use(src, cap)];
+  let sites = [];
+  for (i in range(cap)) {
+    let any = false;
+    for (li in range(len(lists))) {
+      let L = lists[li];
+      if (i < len(L)) {
+        push(sites, L[i]);
+        any = true;
+      }
+      if (len(sites) >= cap) { break; }
+    }
+    if (not any) { break; }
+    if (len(sites) >= cap) { break; }
+  }
+  return sites;
+}
+
+# ---- equivalence pre-filter ------------------------------
+
+fn _strip_comments(src) {
+  # single-pass #...\n removal honoring "..." strings.
+  # bound: kin strings may contain \" -- prev-char check
+  # approximates; '#' inside a string stays literal.
+  let out = "";
+  let instr = false;
+  let incomment = false;
+  let n = len(src);
+  for (i in range(n)) {
+    let c = src[i];
+    if (incomment) {
+      if (c == "\n") {
+        incomment = false;
+        out = out + c;
+      }
+    } else if (c == "#" and not instr) {
+      incomment = true;
+    } else {
+      if (c == "\"" and (i == 0 or src[i - 1] != "\\")) {
+        instr = not instr;
+      }
+      out = out + c;
+    }
+  }
+  return out;
+}
+
+fn _norm(src) {
+  # comment-stripped, whitespace-free canonical form --
+  # equal norms => semantically identical [comment-only
+  # or ws-only mutation].
+  let s = _strip_comments(src);
+  let out = "";
+  for (i in range(len(s))) {
+    if (not _is_space(s[i])) { out = out + s[i]; }
+  }
+  return out;
+}
+
+fn _apply_mut(src, site) {
+  let p = get(site, "pos");
+  let old = get(site, "old");
+  let new = get(site, "new");
+  return slice(src, 0, p) + new
+         + slice(src, p + len(old));
+}
+
+# ---- parent + input discovery ----------------------------
+
+fn _parents() {
+  let out = [];
+  let seen = {};
+  let a = core_glob("staging/*/kin/impl.kin");
+  let b = core_glob("staging/*/*/kin/impl.kin");
+  for (p in a) {
+    if (not has(seen, p)) { set(seen, p, 1); push(out, p); }
+  }
+  for (p in b) {
+    if (not has(seen, p)) { set(seen, p, 1); push(out, p); }
+  }
+  return out;
+}
+
+
+
+
+
+fn _emit(orow) {
+  let er = core_emit_row("kin_mutagen_rows.jsonl", orow);
+  if (is_err(er)) { return {"error": reason(er)}; }
+  return {};
+}
+
+fn main(args) {
+  let STATE = "kin_mutagen_state.json";
+  let DIR = "staging/kin_mutagen";
+  let SURV = DIR + "/survivors";
+  let CAP = 40;
+  let SCAP = 500;
+  let ICAP = 8;
+
+  let plist = _parents();
+  if (len(args) > 0 and str(args[0]) != "") {
+    plist = [str(args[0])];
+  }
+
+  let state = {};
+  let sraw = load(STATE);
+  if (not is_err(sraw)) {
+    let st = json_parse(sraw);
+    if (is_dict(st)) { state = st; }
+  }
+
+  let np = len(plist);
+  let quota = CAP / np;
+  if (quota < 1) { quota = 1; }
+
+  # pass 0: per-parent quota; pass 1: fill leftover budget
+  let budget = CAP;
+  let totals = {"done": 0, "killed": 0, "survived": 0,
+                "invalid": 0, "equiv": 0, "checkonly": 0,
+                "skipped": 0};
+
+  for (pass in range(2)) {
+    for (pi in range(np)) {
+      if (budget <= 0) { break; }
+      let parent = plist[pi];
+      let praw = load(parent);
+      if (is_err(praw)) { continue; }
+      let psrc = praw;
+      let psha = core_sha256(psrc);
+      let pshort = slice(psha, 0, 10);
+      let sites = _sites_all(psrc, SCAP);
+      let inputs = _collect_inputs(parent, ICAP);
+      # battery-version hash: input-set changes re-open
+      # the landscape [strengthened batteries MUST
+      # re-measure old survivors -- 2026-12-27]
+      let ibuf = "";
+      for (ii in range(len(inputs))) {
+        ibuf = ibuf + inputs[ii] + "|";
+      }
+      let ishort = slice(core_sha256(ibuf), 0, 8);
+      let pouts = [];
+      let pouts_ready = false;
+      let pdone = 0;
+
+      for (si in range(len(sites))) {
+        if (budget <= 0) { break; }
+        if (pass == 0 and pdone >= quota) { break; }
+        let site = sites[si];
+        let sig = parent + "|" + pshort + "|" + ishort + "|"
+                  + str(get(site, "cls")) + "|"
+                  + str(get(site, "pos")) + "|"
+                  + str(get(site, "old"));
+        if (has(state, sig)) {
+          if (pass == 0) {
+            set(totals, "skipped", get(totals, "skipped") + 1);
+          }
+          continue;
+        }
+        set(state, sig, 1);
+        budget = budget - 1;
+        pdone = pdone + 1;
+        set(totals, "done", get(totals, "done") + 1);
+
+        let msrc = _apply_mut(psrc, site);
+        let mname = "mut_" + pshort + "_"
+                    + str(get(site, "cls")) + "_"
+                    + str(get(site, "pos")) + ".kin";
+        let mpath = DIR + "/" + mname;
+        let sv = save(mpath, msrc);
+        if (is_err(sv)) { return {"error": reason(sv)}; }
+
+        # equiv pre-filter: comment/ws-only mutation?
+        if (_norm(msrc) == _norm(psrc)) {
+          let er2 = _emit({"t": core_now(),
+                           "verdict": "MUTANT-EQUIVALENT",
+                           "family": "kin-mutagen",
+                           "parent": parent, "mutant": mpath,
+                           "cls": get(site, "cls"),
+                           "pos": get(site, "pos"),
+                           "old": get(site, "old"),
+                           "new": get(site, "new"),
+                           "index": {"context": "kin-mutagen",
+                                     "scale": "mutation-landscape",
+                                     "objective": "gen-gate-ledger"}});
+          if (has(er2, "error")) { return er2; }
+          set(totals, "equiv", get(totals, "equiv") + 1);
+          continue;
+        }
+
+        # gate 1: in-process parse+lint
+        let ck = core_kin_check(mpath);
+        if (is_err(ck) or not get(ck, "ok")) {
+          let er2 = _emit({"t": core_now(),
+                           "verdict": "MUTANT-INVALID",
+                           "family": "kin-mutagen",
+                           "parent": parent, "mutant": mpath,
+                           "cls": get(site, "cls"),
+                           "pos": get(site, "pos"),
+                           "old": get(site, "old"),
+                           "new": get(site, "new"),
+                           "index": {"context": "kin-mutagen",
+                                     "scale": "mutation-landscape",
+                                     "objective": "gen-gate-ledger"}});
+          if (has(er2, "error")) { return er2; }
+          set(totals, "invalid", get(totals, "invalid") + 1);
+          continue;
+        }
+
+        # gate 2: differential abi vs parent outputs
+        let verdict = "MUTANT-CHECK-OK";
+        let ndiff = 0;
+        let firstbad = -1;
+        if (len(inputs) > 0) {
+          if (not pouts_ready) {
+            pouts = _parent_outputs(parent, inputs);
+            pouts_ready = true;
+          }
+          for (ii in range(len(inputs))) {
+            let pv = pouts[ii];
+            if (is_str(pv) and starts(pv, "__")) { continue; }
+            let mv = _abi_out(mpath, inputs[ii]);
+            if (mv != pv) {
+              ndiff = ndiff + 1;
+              if (firstbad < 0) { firstbad = ii; }
+            }
+          }
+          if (ndiff > 0) {
+            verdict = "MUTANT-KILLED";
+            set(totals, "killed", get(totals, "killed") + 1);
+          } else {
+            verdict = "MUTANT-SURVIVES";
+            set(totals, "survived", get(totals, "survived") + 1);
+            # survivor -> queue dir [test-gap witness]
+            let spath = SURV + "/" + mname;
+            let ssv = save(spath, msrc);
+            if (is_err(ssv)) { return {"error": reason(ssv)}; }
+          }
+        } else {
+          set(totals, "checkonly", get(totals, "checkonly") + 1);
+        }
+
+        let er2 = _emit({"t": core_now(), "verdict": verdict,
+                         "family": "kin-mutagen",
+                         "parent": parent, "mutant": mpath,
+                         "cls": get(site, "cls"),
+                         "pos": get(site, "pos"),
+                         "old": get(site, "old"),
+                         "new": get(site, "new"),
+                         "inputs": len(inputs), "diffs": ndiff,
+                         "firstbad": firstbad,
+                         "index": {"context": "kin-mutagen",
+                                   "scale": "mutation-landscape",
+                                   "objective": "gen-gate-ledger"}});
+        if (has(er2, "error")) { return er2; }
+      }
+
+      # per-parent heartbeat
+      let se = _emit({"t": core_now(),
+                      "verdict": "MUTAGEN-SUMMARY",
+                      "family": "kin-mutagen", "parent": parent,
+                      "parentsha": pshort,
+                      "sites": len(sites), "inputs": len(inputs),
+                      "index": {"context": "kin-mutagen",
+                                "scale": "mutation-landscape",
+                                "objective": "gen-gate-ledger"}});
+      if (has(se, "error")) { return se; }
+    }
+  }
+
+  let s2 = save(STATE, to_json(state));
+  if (is_err(s2)) { return {"error": reason(s2)}; }
+
+  return {"parents": np, "done": totals["done"],
+          "killed": totals["killed"],
+          "survived": totals["survived"],
+          "invalid": totals["invalid"],
+          "equiv": totals["equiv"],
+          "checkonly": totals["checkonly"],
+          "skipped": totals["skipped"],
+          "budget_left": budget};
+}

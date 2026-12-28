@@ -1,0 +1,321 @@
+# goal_deck_kin.kin -- kin port of goal_deck.py
+# [Wave A shadow conversion 2026-12-27].
+#
+# goal-driven wanting: six named goals, each with
+# a live metric -> normalized gap -> band
+# [met/near/far/unmeasured] + trend vs prev
+# census -> goal-shift rows on band transitions.
+# MEASURES, never applies.
+#
+# engine-room edges: core_tail_jsonl [ledgers],
+# core_epoch, core_count_substr [law-yield source
+# scan], core_ledger_fresh [trap-load staleness
+# gate], core_dedupe_emit, core_emit_row.
+# judgment stays kin-side.
+#
+# shadow: goal_deck_kin_rows.jsonl; python
+# primary stays in rotation [non-paired].
+
+fn _latest(path, verdict, n) {
+  # most recent row with verdict in last n lines
+  let res = core_tail_jsonl(path, n);
+  if (is_err(res)) { return null; }
+  let rows = get(res, "rows", []);
+  let best = null;
+  for (r in rows) {
+    if (get(r, "verdict", "") == verdict) {
+      best = r;
+    }
+  }
+  return best;
+}
+
+fn _m_law_yield() {
+  # certified closed-form laws = count of
+  # 'kind': literals in certified_laws.py source
+  let c = core_count_substr("certified_laws.py",
+                            "'kind':");
+  if (is_err(c)) { return 0.0; }
+  return float(c);
+}
+
+fn _m_provenance() {
+  let r = _latest("provenance_dag_rows.jsonl",
+                  "provenance-census", 200);
+  if (r == null) { return null; }
+  let s = get(r, "total_stamped", 0);
+  let u = get(r, "total_unstamped", 0);
+  if (s + u == 0) { return null; }
+  return s / (s + u);
+}
+
+fn _m_dead_vocab() {
+  let r = _latest("estate_graph_rows.jsonl",
+                  "estate-census", 100);
+  if (r == null) { return null; }
+  return float(get(r, "n_dead_vocab", 0));
+}
+
+fn _m_orphan_debt() {
+  let r = _latest("estate_graph_rows.jsonl",
+                  "estate-census", 100);
+  if (r == null) { return null; }
+  return float(get(r, "n_orphan_active", 0));
+}
+
+fn _m_finding_flow() {
+  # real-finding rows per day over the
+  # interesting_findings tail window
+  let VOCAB = ["VERIFIED-CHAOS",
+               "signal-candidate",
+               "chaotic-attractor-present",
+               "contracting-verified", "replicated",
+               "code-survives", "INTEREST"];
+  let EXCLUDE = ["GAP-", "FIDELITY", "SCANNED",
+                 "heartbeat", "census", "measured",
+                 "NO-VERDICT"];
+  let res = core_tail_jsonl(
+      "interesting_findings.jsonl", 3000);
+  if (is_err(res)) { return null; }
+  let rows = get(res, "rows", []);
+  let hits = [];
+  for (r in rows) {
+    let v = str(get(r, "verdict", ""));
+    let skip = false;
+    for (x in EXCLUDE) {
+      if (contains(v, x)) { skip = true; }
+    }
+    if (skip) { continue; }
+    let hit = false;
+    for (x in VOCAB) {
+      if (contains(v, x)) { hit = true; }
+    }
+    if (hit) {
+      let t = get(r, "t", null);
+      if (t != null and t != 0 and t != "") {
+        push(hits, core_epoch(t));
+      }
+    }
+  }
+  if (len(hits) < 2) { return null; }
+  # kin max/min are varargs not list-taking -- fold
+  let hmax = hits[0];
+  let hmin = hits[0];
+  for (h in hits) {
+    if (h > hmax) { hmax = h; }
+    if (h < hmin) { hmin = h; }
+  }
+  let span_d = (hmax - hmin) / 86400.0;
+  if (span_d < 0.25) { span_d = 0.25; }
+  return len(hits) / span_d;
+}
+
+fn _m_trap_load() {
+  # frozen fdr census = cannot-measure -> null
+  if (not core_ledger_fresh("fdr_rows.jsonl")) {
+    return null;
+  }
+  let r = _latest("fdr_rows.jsonl", "fdr-census",
+                  200);
+  if (r == null) { return null; }
+  return float(get(r, "n_rejected", 0));
+}
+
+fn _gap(g, cur) {
+  # normalized distance to target ->
+  # [gap01, band]
+  if (cur == null) { return [null, "unmeasured"]; }
+  let tgt = get(g, "target", 0);
+  let dir = get(g, "direction", "");
+  let gap = 0.0;
+  if (dir == "max") {
+    let prog = 1.0;
+    if (tgt != 0) {
+      prog = min(cur / tgt, 1.5) / 1.5;
+    }
+    gap = max(0.0, 1.0 - prog);
+  } else {
+    let ref = tgt + 5.0;
+    if (ref != 0) {
+      gap = min(max(0.0, cur - tgt) / ref, 1.0);
+    } else {
+      gap = 0.0;
+    }
+  }
+  let band = "far";
+  if (gap < 0.15) {
+    band = "met";
+  } else {
+    if (gap < 0.5) { band = "near"; }
+  }
+  return [round(gap, 3), band];
+}
+
+fn _prev_bands(ledger) {
+  # {name: band} from latest goal-census in OWN
+  # shadow ledger
+  let res = core_tail_jsonl(ledger, 50);
+  if (is_err(res)) { return {}; }
+  let rows = get(res, "rows", []);
+  let out = {};
+  for (r in rows) {
+    if (get(r, "verdict", "") == "goal-census"
+        and has(r, "goals")) {
+      let gs = get(r, "goals");
+      for (g in gs) {
+        set(out, get(g, "name", ""),
+            get(g, "band", null));
+      }
+    }
+  }
+  return out;
+}
+
+fn main(args) {
+  let now = core_now();
+  let OUT = "goal_deck_kin_rows.jsonl";
+  let CODE = "kin/organs/goal_deck_kin.kin";
+
+  let GOALS = [
+    {"name": "law-yield", "direction": "max",
+     "target": 20, "weight": 1.0,
+     "desc": "certified closed-form laws"},
+    {"name": "provenance", "direction": "max",
+     "target": 0.9, "weight": 1.0,
+     "desc": "stamped fraction of sampled rows"},
+    {"name": "dead-vocab", "direction": "min",
+     "target": 0, "weight": 0.8,
+     "desc": "assertion rows no consumer reaches"},
+    {"name": "orphan-debt", "direction": "min",
+     "target": 10, "weight": 0.8,
+     "desc": "active unmanaged emitters"},
+    {"name": "finding-flow", "direction": "max",
+     "target": 5.0, "weight": 1.0,
+     "desc": "real findings per day"},
+    {"name": "trap-load", "direction": "min",
+     "target": 0, "weight": 0.6,
+     "desc": "BH-rejected rate shifts"}];
+
+  let goals = [];
+  for (g in GOALS) {
+    let name = get(g, "name", "");
+    let cur = null;
+    if (name == "law-yield") {
+      cur = _m_law_yield();
+    } else {
+      if (name == "provenance") {
+        cur = _m_provenance();
+      } else {
+        if (name == "dead-vocab") {
+          cur = _m_dead_vocab();
+        } else {
+          if (name == "orphan-debt") {
+            cur = _m_orphan_debt();
+          } else {
+            if (name == "finding-flow") {
+              cur = _m_finding_flow();
+            } else {
+              if (name == "trap-load") {
+                cur = _m_trap_load();
+              }
+            }
+          }
+        }
+      }
+    }
+    let gb = _gap(g, cur);
+    push(goals, {"name": name,
+                 "direction": get(g, "direction", ""),
+                 "target": get(g, "target", 0),
+                 "current": cur,
+                 "gap": gb[0], "band": gb[1],
+                 "weight": get(g, "weight", 0),
+                 "desc": get(g, "desc", "")});
+  }
+
+  let prev = _prev_bands(OUT);
+  for (g in goals) {
+    let pname = get(g, "name", "");
+    let pb = get(prev, pname, null);
+    let band = get(g, "band", "");
+    let trend = "stable";
+    if ((pb == "far" or pb == "near")
+        and band == "met") {
+      trend = "improving";
+    } else {
+      if (pb == "met" and
+          (band == "near" or band == "far")) {
+        trend = "degrading";
+      }
+    }
+    set(g, "trend", trend);
+  }
+
+  # band shifts -> goal-shift rows [first 10]
+  let shifts = [];
+  for (g in goals) {
+    let pname = get(g, "name", "");
+    let pb = get(prev, pname, null);
+    if (pb != null and pb != get(g, "band", "")) {
+      push(shifts, pname);
+    }
+  }
+  let nsh = 0;
+  for (name in shifts) {
+    if (nsh >= 10) { break; }
+    nsh = nsh + 1;
+    for (g in goals) {
+      if (get(g, "name", "") == name) {
+        let fr = {"t": now,
+                  "verdict": "goal-shift",
+                  "goal": name,
+                  "from_band": get(prev, name, null),
+                  "to_band": get(g, "band", null),
+                  "current": get(g, "current", null),
+                  "index": {"context": "goal-deck",
+                            "scale": "band-shift",
+                            "objective": "goal-driven "
+                              + "wanting"},
+                  "row_class": "measurement",
+                  "exposure_grade": "immune"};
+        let fe = core_emit_row(OUT, fr);
+        if (is_err(fe)) { return fe; }
+      }
+    }
+  }
+
+  let n_far = 0;
+  let n_met = 0;
+  for (g in goals) {
+    let b = get(g, "band", "");
+    if (b == "far") { n_far = n_far + 1; }
+    if (b == "met") { n_met = n_met + 1; }
+  }
+
+  let row = {"t": now,
+             "verdict": "goal-census",
+             "goals": goals,
+             "n_far": n_far,
+             "n_met": n_met,
+             "index": {"context": "goal-deck",
+                       "scale": "family-summary",
+                       "objective": "goal-driven "
+                         + "wanting: measure, never "
+                         + "apply"},
+             "row_class": "measurement",
+             "exposure_grade": "immune"};
+  let er = core_dedupe_emit("goal_deck_kin", OUT,
+                            row, "goal landscape "
+                            + "unchanged", CODE);
+  if (is_err(er)) { return er; }
+
+  let parts = [];
+  for (g in goals) {
+    push(parts, get(g, "name", "") + "=" +
+               str(get(g, "current", null)) + "(" +
+               str(get(g, "band", "")) + ")");
+  }
+  print("[goals_kin] " + join(parts, ", "));
+  return {"n_far": n_far, "n_met": n_met,
+          "dedupe": er};
+}

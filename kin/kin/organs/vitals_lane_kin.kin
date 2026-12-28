@@ -1,0 +1,490 @@
+# vitals_lane_kin.kin -- kin port of vitals_lane.py
+# [Wave A conversion 2026-12-27; shadow-parity path].
+#
+# function: continuous health metrics so degeneracy is
+# caught live. W27 per-space census health [entropy,
+# diversity, frozen-census flags]; W30 ledger hygiene
+# [content-dup, obj-diversity, cadence-relative staleness,
+# orphan-writer]. ALL judgment in kin; mechanical
+# resolution [approved/retired/suite/registry/writer-map/
+# cache-shape/epoch] via core_estate_modules,
+# core_cache_shape, core_epoch -- engine room returns
+# data, kin judges.
+#
+# out:   vitals_rows.jsonl  [space-vitals +
+#        ledger-vitals rows, same schema as python]
+#
+# parity notes: canon() reproduces python's
+# json.dumps(sort_keys=True) PARTITION (equal-row
+# grouping), not the byte string; flag strings match
+# python formatting [.0f approximated by int(r+0.5) --
+# exact-.5 silence ratios are measure-zero].
+
+use "../core/kin_util.kin";
+
+fn _entropy(counts) {
+  # counts: {value: n} -> Shannon entropy in bits.
+  # mirrors python entropy(Counter)
+  let tot = 0;
+  for (k in counts) { tot = tot + counts[k]; }
+  if (tot == 0) { return 0.0; }
+  let s = 0.0;
+  for (k in counts) {
+    let c = counts[k];
+    if (c > 0) {
+      let p = c / tot;
+      s = s + p * ln(p) / ln(2.0);
+    }
+  }
+  return 0.0 - s;
+}
+
+fn _canon(v) {
+  # canonical serialization for dup-signatures:
+  # dicts sorted by key recursively [parity with
+  # python json.dumps(sort_keys=True) partition].
+  if (is_dict(v)) {
+    let ks = keys(v);
+    ks = sort(ks);
+    let parts = [];
+    for (i in range(len(ks))) {
+      push(parts, str(ks[i]) + "=" + _canon(get(v, ks[i])));
+    }
+    return "{" + join(parts, ",") + "}";
+  }
+  if (is_list(v)) {
+    let parts = [];
+    for (i in range(len(v))) {
+      push(parts, _canon(v[i]));
+    }
+    return "[" + join(parts, ",") + "]";
+  }
+  return str(v);
+}
+
+fn _sig(row) {
+  # dup-signature: row minus volatile fields,
+  # canonicalized. VOL mirrors python.
+  let VOL = {"t": 1, "ts": 1, "stored_at": 1,
+             "age_h": 1};
+  let d = {};
+  for (k in keys(row)) {
+    if (not has(VOL, k)) { set(d, k, get(row, k)); }
+  }
+  return _canon(d);
+}
+
+fn _tail(path, n) {
+  # bounded tail rows via engine [malformed skipped
+  # engine-side too]
+  let tj = core_tail_jsonl(path, n);
+  if (is_err(tj)) { return []; }
+  return get(tj, "rows");
+}
+
+fn _stem_mod(name) {
+  # strip .py suffix
+  if (len(name) > 3
+      and slice(name, len(name) - 3, len(name)) == ".py") {
+    return slice(name, 0, len(name) - 3);
+  }
+  return name;
+}
+
+fn _set_add(dst, src) {
+  for (k in src) { set(dst, k, 1); }
+  return dst;
+}
+
+fn _names_of(dictv) {
+  # dict keys -> list
+  let out = [];
+  for (k in dictv) { push(out, k); }
+  return out;
+}
+
+fn _space_vitals() {
+  let OUT = "vitals_lane_kin_rows.jsonl";
+  # W27: per (space,context) census health over
+  # math_finder_rows census rows.
+  let out = [];
+  let rows = _tail("math_finder_rows.jsonl", 3000);
+  let groups = {};
+  for (i in range(len(rows))) {
+    let r = rows[i];
+    if (get(r, "verdict") != "census") { continue; }
+    let idx = get(r, "index", {});
+    let ctx = "?";
+    if (is_dict(idx)) {
+      ctx = str(get(idx, "context", "?"));
+    }
+    if (not has(groups, ctx)) { set(groups, ctx, []); }
+    push(get(groups, ctx), r);
+  }
+  for (ctx in groups) {
+    let rs = get(groups, ctx);
+    if (len(rs) > 12) { rs = slice(rs, len(rs) - 12,
+                                    len(rs)); }
+    if (len(rs) < 4) { continue; }
+    # census diversity: distinct serialized census/specimens
+    let seen = {};
+    for (i in range(len(rs))) {
+      let r = rs[i];
+      let cv = "?";
+      if (has(r, "census")) { cv = get(r, "census"); }
+      else if (has(r, "specimens")) {
+        cv = get(r, "specimens");
+      }
+      set(seen, _canon(cv), 1);
+    }
+    let diversity = len(seen) / len(rs);
+    # verdict entropy: all rows are 'census' -> 0.0,
+    # ported faithfully [python computes the same
+    # constant]
+    let vc = {};
+    for (i in range(len(rs))) {
+      let v = str(get(rs[i], "verdict"));
+      if (has(vc, v)) {
+        set(vc, v, get(vc, v) + 1);
+      } else { set(vc, v, 1); }
+    }
+    let ent = _entropy(vc);
+    let flags = [];
+    if (diversity <= 0.2 and len(rs) >= 8) {
+      push(flags, "frozen-census");
+    }
+    let row = {"t": core_now(),
+               "verdict": "space-vitals",
+               "context": ctx,
+               "n_census": len(rs),
+               "census_diversity": round(diversity, 3),
+               "entropy_bits": round(ent, 3),
+               "flags": flags,
+               "index": {"context": "space-health-vitals",
+                         "scale": "rolling-census",
+                         "objective":
+                           "blind-measurement-early-warning"}};
+    let er = core_emit_row(OUT, row);
+    if (is_err(er)) { return {"error": reason(er)}; }
+    push(out, row);
+  }
+  return out;
+}
+
+fn _approved_sets(estate) {
+  # port of _approved() + _lane_owned() + _retired()
+  # set logic over core_estate_modules data.
+  # GOVERNED_EXTRA mirrors vitals_lane.py frozenset
+  # [declared constant -- estate_graph infra class].
+  let EXTRA = ["auto", "passive_runner", "estate_doctor",
+    "selfwork", "doctrine_probe", "adversary", "governor",
+    "register_to_tests", "fin_forward", "pm_ledger",
+    "mathcore", "dedupe", "dedupe_emit", "lane_registry",
+    "validate_lane", "claims_registry",
+    "specimen_manifest", "suite_core", "correctness_probe",
+    "stupid_probe", "golden_probe", "hypothesis_probe",
+    "bigball_probe", "quality_space_probe",
+    "kernel_property_tests", "lane_preflight", "fog_piercer",
+    "audit_selftest", "chemstupid", "ts_wall", "ts_router",
+    "touchstone_lang", "pattern_registry", "meltguard",
+    "loadscale_v2", "conductor_audit", "golden_anchors"];
+
+  let approved = get(estate, "approved");
+  let retired = {};
+  for (k in get(estate, "retired")) { set(retired, k, 1); }
+  let infra = {};
+  for (i in range(len(EXTRA))) {
+    set(infra, _stem_mod(EXTRA[i]), 1);
+  }
+
+  # governed = approved names + EXTRA + suite members +
+  # retired + registry source stems  [_approved()]
+  let governed = {};
+  for (k in approved) { set(governed, k, 1); }
+  for (i in range(len(EXTRA))) { set(governed, EXTRA[i], 1); }
+  for (k in get(estate, "retired")) {
+    set(governed, k, 1);
+  }
+  let suite_members = {};
+  for (sk in get(estate, "suite_members")) {
+    let mem = get(get(estate, "suite_members"), sk);
+    for (i in range(len(mem))) {
+      set(governed, mem[i], 1);
+      set(suite_members, mem[i], 1);
+    }
+  }
+  # registry source stems -> governed + owned modules
+  let src_stems = {};
+  for (lk in get(estate, "sources")) {
+    let files = get(get(estate, "sources"), lk);
+    for (i in range(len(files))) {
+      set(src_stems, _stem_mod(files[i]), 1);
+      set(governed, _stem_mod(files[i]), 1);
+    }
+  }
+
+  # owned = for each module in (approved + suite members
+  # + source stems): stem + declared _rows.jsonl stems
+  # [_lane_owned() -- NOTE: no EXTRA, no retired]
+  let owned = {};
+  let modnames = {};
+  for (k in approved) { set(modnames, k, 1); }
+  for (k in suite_members) { set(modnames, k, 1); }
+  for (k in src_stems) { set(modnames, k, 1); }
+  let declared = get(estate, "declared");
+  for (m in modnames) {
+    let stem = _stem_mod(m);
+    set(owned, stem, 1);
+    let leds = [];
+    if (has(declared, stem)) {
+      leds = get(declared, stem);
+    }
+    for (i in range(len(leds))) {
+      let b = leds[i];
+      # basename
+      for (j in range(len(b))) {
+        if (b[j] == "/") { b = slice(b, j + 1, len(b)); }
+      }
+      if (len(b) > 11
+          and slice(b, len(b) - 11, len(b))
+              == "_rows.jsonl") {
+        set(owned, slice(b, 0, len(b) - 11), 1);
+      }
+    }
+  }
+  return {"governed": governed, "owned": owned,
+          "retired": retired, "infra": infra};
+}
+
+fn _writer_stems(estate, lane) {
+  # writers of this ledger stem -> module stems
+  let writers = get(get(estate, "writers"), lane);
+  if (not is_list(writers)) { return []; }
+  let out = [];
+  for (i in range(len(writers))) {
+    push(out, _stem_mod(writers[i]));
+  }
+  return out;
+}
+
+fn _all_stems_in(setd, stems) {
+  # stems nonempty and every stem in setd?
+  if (len(stems) == 0) { return false; }
+  for (i in range(len(stems))) {
+    if (not has(setd, stems[i])) { return false; }
+  }
+  return true;
+}
+
+fn _any_in(setd, stems) {
+  for (i in range(len(stems))) {
+    if (has(setd, stems[i])) { return true; }
+  }
+  return false;
+}
+
+fn _ledger_vitals(estate, sets) {
+  let OUT = "vitals_lane_kin_rows.jsonl";
+  let governed = get(sets, "governed");
+  let owned = get(sets, "owned");
+  let retired = get(sets, "retired");
+  let infra = get(sets, "infra");
+  let SKIP = {"vitals": 1, "notable": 1, "interesting": 1,
+              "doctor": 1, "sysprobe": 1,
+              "pattern_registry": 1};
+  let files = core_glob("*_rows.jsonl");
+  for (fi in range(len(files))) {
+    let path = files[fi];
+    let lane = slice(path, 0, len(path) - 11);
+    if (not has(owned, lane)) { continue; }
+    if (has(retired, lane)) { continue; }
+    if (has(SKIP, lane)) { continue; }
+    let rs = _tail(path, 200);
+    if (len(rs) < 10) { continue; }
+    let wstems = _writer_stems(estate, lane);
+    # corpse-ledger skip: stem retired OR all writers retired
+    if (has(retired, lane)
+        or _all_stems_in(retired, wstems)) { continue; }
+    # infra-only skip: stem infra OR all writers infra
+    if (has(infra, lane)
+        or _all_stems_in(infra, wstems)) { continue; }
+
+    # substantive rows: exclude heartbeat verdicts/kinds
+    let sub = [];
+    for (i in range(len(rs))) {
+      let r = rs[i];
+      if (get(r, "verdict") != "heartbeat-no-change"
+          and get(r, "kind") != "heartbeat") {
+        push(sub, r);
+      }
+    }
+    let hb_frac = 1.0 - len(sub) / len(rs);
+
+    # content-dup over substantive-or-all
+    let pool = sub;
+    if (len(pool) == 0) { pool = rs; }
+    let seen = {};
+    for (i in range(len(pool))) {
+      set(seen, _sig(pool[i]), 1);
+    }
+    let dup = 1.0;
+    if (len(pool) > 0) {
+      dup = 1.0 - len(seen) / len(pool);
+    }
+
+    # obj diversity [coverage gate: needs >=50 rows and
+    # >=50% carrying obj/space]
+    let obj_rows = [];
+    for (i in range(len(rs))) {
+      let r = rs[i];
+      if (get(r, "obj") or get(r, "space")) {
+        push(obj_rows, r);
+      }
+    }
+    let obj_div = -1.0;
+    let has_obj_div = false;
+    if (len(rs) >= 50
+        and len(obj_rows) >= 0.5 * len(rs)) {
+      let objs = {};
+      for (i in range(len(obj_rows))) {
+        let r = obj_rows[i];
+        let ov = "";
+        if (has(r, "obj")) { ov = get(r, "obj"); }
+        else { ov = get(r, "space"); }
+        set(objs, str(ov), 1);
+      }
+      obj_div = len(objs) / len(obj_rows);
+      has_obj_div = true;
+    }
+
+    # timestamps -> epochs, sorted
+    let ts = [];
+    for (i in range(len(rs))) {
+      let r = rs[i];
+      let tv = 0;
+      if (has(r, "t")) { tv = get(r, "t"); }
+      else if (has(r, "ts")) { tv = get(r, "ts"); }
+      else if (has(r, "timestamp")) {
+        tv = get(r, "timestamp");
+      }
+      push(ts, core_epoch(tv));
+    }
+    ts = sort(ts);
+    let maxts = 0.0;
+    if (len(ts) > 0) { maxts = ts[len(ts) - 1]; }
+    let fresh_h = -1.0;
+    let has_fresh = false;
+    if (maxts != 0.0) {
+      fresh_h = (core_now() - maxts) / 3600.0;
+      has_fresh = true;
+    }
+
+    let flags = [];
+    let notes = [];
+    let stale = has_fresh and fresh_h > 72;
+    if (dup > 0.9 and len(sub) >= 10 and not stale) {
+      # cache-shape scan on FIRST writer only
+      # [python writers_here[:1]]
+      let writers = get(get(estate, "writers"), lane);
+      let scan = {};
+      let scanned = false;
+      if (is_list(writers) and len(writers) > 0) {
+        scan = core_cache_shape(writers[0]);
+        scanned = true;
+      }
+      let csig = [];
+      let rsig = [];
+      if (is_dict(scan)) {
+        if (is_list(get(scan, "cache_signals"))) {
+          csig = get(scan, "cache_signals");
+        }
+        if (is_list(get(scan, "recompute_signals"))) {
+          rsig = get(scan, "recompute_signals");
+        }
+      }
+      if (scanned and len(csig) > 0 and len(rsig) == 0) {
+        push(flags, "stuck-cache-suspect [uniformity + "
+                    + "replay, no recompute]");
+      } else if (scanned and len(rsig) > 0) {
+        push(notes, "uniform-but-recomputing "
+                    + "[witness-healthy]");
+      } else {
+        push(flags, "content-dup>90% [writer unscanned "
+                    + "-- unresolved]");
+      }
+    }
+    if (has_obj_div and obj_div < 0.05) {
+      push(flags, "single-object");
+    }
+    if (not has_fresh) {
+      push(flags, "no-timestamp");
+    } else {
+      # cadence-relative staleness
+      let gaps = [];
+      for (i in range(1, len(ts))) {
+        let g = ts[i] - ts[i - 1];
+        if (g > 0) { push(gaps, g); }
+      }
+      gaps = sort(gaps);
+      let med_gap_h = 0.0;
+      if (len(gaps) > 0) {
+        med_gap_h = gaps[len(gaps) // 2] / 3600.0;
+      }
+      if (med_gap_h > 0) {
+        let ratio = fresh_h / med_gap_h;
+        if (ratio > 20 and fresh_h > 24) {
+          push(flags, "stale[" + str(int(ratio + 0.5))
+                      + "x-cadence-silent]");
+        } else if (fresh_h > 72) {
+          push(flags, "stale>72h");
+        }
+      } else if (fresh_h > 72) {
+        push(flags, "stale>72h");
+      }
+    }
+    let writers = get(get(estate, "writers"), lane);
+    if (not is_list(writers)) { writers = []; }
+    let wstems2 = _writer_stems(estate, lane);
+    if (len(writers) > 0 and not _any_in(governed, wstems2)) {
+      push(flags, "orphan-writer");
+    } else if (len(writers) == 0) {
+      push(flags, "no-writer");
+    }
+
+    let w3 = writers;
+    if (len(w3) > 3) { w3 = slice(w3, 0, 3); }
+    let odv = null;
+    if (has_obj_div) { odv = round(obj_div, 3); }
+    let fhv = null;
+    if (has_fresh) { fhv = round(fresh_h, 1); }
+    let row = {"t": core_now(),
+               "verdict": "ledger-vitals",
+               "lane": lane,
+               "n_rows": len(rs),
+               "content_dup": round(dup, 3),
+               "heartbeat_frac": round(hb_frac, 3),
+               "obj_diversity": odv,
+               "fresh_h": fhv,
+               "writers": w3,
+               "flags": flags,
+               "notes": notes,
+               "index": {"context": "ledger-hygiene",
+                         "scale": "rolling-200",
+                         "objective":
+                           "spam-disease-early-warning"}};
+    let er = core_emit_row(OUT, row);
+    if (is_err(er)) { return {"error": reason(er)}; }
+  }
+  return {};
+}
+
+fn main(args) {
+  let sv = _space_vitals();
+  if (has(sv, "error")) { return sv; }
+  let estate = core_estate_modules();
+  if (is_err(estate)) { return {"error": reason(estate)}; }
+  let sets = _approved_sets(estate);
+  let lv = _ledger_vitals(estate, sets);
+  if (has(lv, "error")) { return lv; }
+  return {"space_contexts": len(sv)};
+}

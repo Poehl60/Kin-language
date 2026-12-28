@@ -1,0 +1,239 @@
+# dark_scan_kin.kin -- kin port of dark_scan.py
+# [Wave B mechanical conversion 2026-12-27].
+#
+# emitters-vs-consumers census [P5 decorative-
+# computation at estate scale]. three axes:
+#   ORPHAN-MODULE  -- .py in estate root not an
+#                     approved lane, not kernel-
+#                     pinned, never imported-or-
+#                     named by any approved lane src
+#   UNREAD-LEDGER  -- *_rows.jsonl whose filename
+#                     appears in NO approved lane src
+#   STAGING-PILING -- autogen staging dirs: file
+#                     count + oldest age
+#
+# faithful-port notes:
+#   * lane_registry.source_for suffix rules +
+#     substring fallback reimplemented in kin
+#     [pure string/list ops -- no bridge needed]
+#   * _imports_of -> core_imports_of [engine-room
+#     ast.parse edge, 2026-12-27]
+#   * staging age -> core_walk f[2] mtime [field
+#     appended same day, f[0]/f[1] unchanged]
+#   * emit_or_heartbeat -> core_dedupe_emit,
+#     shadow ledger dark_scan_kin_rows.jsonl
+#
+# advisory census only -- never gates.
+
+fn _approved() {
+  let raw = load("approved_lanes.txt");
+  if (is_err(raw)) { return []; }
+  let out = [];
+  for (ln in split(raw, "\n")) {
+    let s = strip(ln);
+    if (len(s) > 0 and not starts(s, "#")) {
+      push(out, s);
+    }
+  }
+  return out;
+}
+
+fn _is_file(path) {
+  # existence probe via load err -- directories
+  # also fail load on py3 [IsADirectoryError]
+  return not is_err(load(path));
+}
+
+fn _source_for(lane, pyfiles) {
+  # lane_registry.source_for faithful port:
+  # suffix ladder then lowercase-substring
+  # fallback over sorted .py census.
+  let sfxs = ["", "_lane", "_check", "_generator",
+              "_finder", "_probe", "_gate",
+              "_scan", "_audit"];
+  let hits = [];
+  for (sfx in sfxs) {
+    let cand = lane + sfx + ".py";
+    if (cand in pyfiles and not (cand in hits)) {
+      push(hits, cand);
+    }
+  }
+  if (len(hits) == 0) {
+    let stem = lower(lane);
+    for (f in pyfiles) {
+      if (contains(lower(f), stem) and
+          not (f in hits)) {
+        push(hits, f);
+      }
+    }
+  }
+  return hits;
+}
+
+fn _lane_sources(lanes, pyfiles) {
+  # {lane: [source texts]} -- mirrors python:
+  # read each resolved file, skip unreadable;
+  # fallback <lane>.py when texts empty.
+  let out = {};
+  for (lane in lanes) {
+    let texts = [];
+    for (f in _source_for(lane, pyfiles)) {
+      let t = load(f);
+      if (not is_err(t)) { push(texts, t); }
+    }
+    if (len(texts) == 0) {
+      let fb = lane + ".py";
+      if (fb in pyfiles) {
+        let t = load(fb);
+        if (not is_err(t)) { push(texts, t); }
+      }
+    }
+    set(out, lane, texts);
+  }
+  return out;
+}
+
+fn _imports_union(sources) {
+  # union of core_imports_of over all lane texts
+  let acc = {};
+  for (lane in keys(sources)) {
+    for (t in get(sources, lane)) {
+      for (m in core_imports_of(t)) {
+        set(acc, m, true);
+      }
+    }
+  }
+  return acc;
+}
+
+fn _all_src(sources, extra) {
+  let parts = [];
+  for (lane in keys(sources)) {
+    for (t in get(sources, lane)) { push(parts, t); }
+  }
+  for (t in extra) { push(parts, t); }
+  return join(parts, "\n");
+}
+
+fn census() {
+  let lanes = _approved();
+  let dirents = core_listdir(".");
+  let pyfiles = [];
+  for (f in dirents) {
+    if (ends(f, ".py")) { push(pyfiles, f); }
+  }
+  let sources = _lane_sources(lanes, pyfiles);
+
+  # extra consumers: shell drivers + timer/entry
+  # points [python parity: .sh/.timer/.service plus
+  # the named guard set]
+  let extra = [];
+  let named = ["estate_doctor.py", "auto.py",
+               "passive_runner.sh",
+               "maybe_monitor.sh"];
+  for (f in dirents) {
+    if (ends(f, ".sh") or ends(f, ".timer") or
+        ends(f, ".service") or (f in named)) {
+      let t = load(f);
+      if (not is_err(t)) { push(extra, t); }
+    }
+  }
+  let all_src = _all_src(sources, extra);
+  let imported = _imports_union(sources);
+
+  # axis 1: orphan modules
+  let orphans = [];
+  let n_orphans = 0;
+  for (f in dirents) {
+    if (not ends(f, ".py")) { continue; }
+    if (f == "mathcore.py") { continue; }
+    let stem = slice(f, 0, len(f) - 3);
+    if (stem in lanes) { continue; }
+    if (has(imported, stem)) { continue; }
+    if (contains(all_src, stem) or
+        contains(all_src, f)) { continue; }
+    n_orphans = n_orphans + 1;
+    if (len(orphans) < 40) { push(orphans, f); }
+  }
+
+  # axis 2: unread ledgers
+  let unread = [];
+  let n_unread = 0;
+  for (f in dirents) {
+    if (not ends(f, "_rows.jsonl")) { continue; }
+    let base = slice(f, 0, len(f) - 6);
+    if (contains(all_src, f) or
+        contains(all_src, base + ".py") or
+        has(imported, base)) { continue; }
+    n_unread = n_unread + 1;
+    if (len(unread) < 40) { push(unread, f); }
+  }
+
+  # axis 3: staging piling
+  let piling = [];
+  let stdirs = ["source_scout", "variants",
+                "autogen-tests-kit_corpus"];
+  let now = core_now();
+  for (d in stdirs) {
+    let p = "../autogen/staging/" + d;
+    let files = core_walk(p);
+    if (len(files) == 0) { continue; }
+    let oldest = files[0][2];
+    for (x in files) {
+      if (x[2] < oldest) { oldest = x[2]; }
+    }
+    push(piling, {"dir": d, "n_files": len(files),
+                  "oldest_age_h": round(
+                      (now - oldest) / 3600.0, 1)});
+  }
+  return {"orphan_modules": orphans,
+          "n_orphans": n_orphans,
+          "unread_ledgers": unread,
+          "n_unread": n_unread,
+          "staging_piling": piling};
+}
+
+fn main(args) {
+  let t0 = core_now();
+  let CODE = "kin/organs/dark_scan_kin.kin";
+  let OUT = "dark_scan_kin_rows.jsonl";
+  let c = census();
+  let st_ok = is_num(get(c, "n_orphans")) and
+              is_num(get(c, "n_unread")) and
+              is_list(get(c, "staging_piling"));
+  let dark = get(c, "n_orphans") +
+             get(c, "n_unread") +
+             len(get(c, "staging_piling"));
+  let row = {"kind": "dark-scan",
+             "verdict": "CENSUS",
+             "t": core_now(),
+             "index": {"context": "dark-scan",
+                       "scale": "estate-modules",
+                       "objective": "built-but-dark "
+                         + "machinery census"},
+             "dark_count": dark,
+             "orphan_modules":
+               get(c, "orphan_modules"),
+             "n_orphans": get(c, "n_orphans"),
+             "unread_ledgers":
+               get(c, "unread_ledgers"),
+             "n_unread": get(c, "n_unread"),
+             "staging_piling":
+               get(c, "staging_piling"),
+             "selftest": st_ok,
+             "elapsed_s": round(core_now() - t0, 2),
+             "row_class": "census",
+             "exposure_grade": "immune"};
+  let er = core_dedupe_emit(
+      "dark_scan_kin", OUT, row,
+      "dark census unchanged", CODE);
+  if (is_err(er)) { return er; }
+  return {"orphan_modules":
+            get(c, "n_orphans"),
+          "n_orphans": get(c, "n_orphans"),
+          "n_unread": get(c, "n_unread"),
+          "piling":
+            len(get(c, "staging_piling")),
+          "selftest": st_ok,
+          "emit": er};
+}

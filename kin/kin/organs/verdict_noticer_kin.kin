@@ -1,0 +1,1015 @@
+# verdict_noticer_kin.kin -- SPLIT PORT [2026-12-27]
+# judgment half of verdict_noticer: scan +
+# scan_gaps + healing_filter + both trove
+# scanners -> findings list. presentation half
+# [n_seen prior, pattern_registry, store,
+# queue.txt, SCANNED emit, keepalive, pacing]
+# stays python ground in verdict_noticer.py
+# via the kin_core_py consumption door.
+#
+# edges used: core_read_jsonl [full-file rows,
+# _ln injected], core_read_text, core_glob,
+# core_tail_jsonl, core_declared_ledgers,
+# core_parse_t, core_mtime, core_now,
+# core_emit_row. scanlib for tolerant loaders.
+#
+# faithful port notes:
+#  - rarity predictor = lane verdict distribution
+#    with KAPPA=30 shrinkage toward estate
+#    global prior [W24a]
+#  - classification ladder order is LOAD-BEARING
+#    [first match wins, mirrors py if/elif chain]
+#  - evidence() ported kin-side so healing_filter
+#    sees identical ev payloads; dict-values
+#    serialize via to_json [~json.dumps, possible
+#    whitespace delta -- cosmetic]
+#  - scan_gaps tail read = core_tail_jsonl(led,200)
+#    last row [py ledger.tail_rows is last-n-VALID
+#    unbounded; 200-line lookback covers corrupt
+#    tails, documented bound]
+#  - strict ledgers [verification/neural] treat any
+#    malformed line as whole-scan failure -> []
+#    [py list-comp raise parity]
+
+use "../core/kin_scanlib.kin";
+
+# ---------------- small helpers --------------------
+
+fn _inlist(lst, v) {
+  for (x in lst) { if (x == v) { return true; } }
+  return false;
+}
+
+fn _any_sub(v, lst) {
+  for (x in lst) {
+    if (contains(v, x)) { return true; }
+  }
+  return false;
+}
+
+fn _pystr(v) {
+  # python str() for the scalar domain rows carry.
+  if (is_null(v)) { return "None"; }
+  if (is_bool(v)) {
+    if (v) { return "True"; }
+    return "False";
+  }
+  return str(v);
+}
+
+fn _vcount_key(r) {
+  # py str(r.get('verdict','NO-VERDICT'))
+  if (has(r, "verdict")) {
+    return _pystr(get(r, "verdict", null));
+  }
+  return "NO-VERDICT";
+}
+
+fn _vdisp(r) {
+  # py str(r.get('verdict','')) -- missing -> ''
+  if (has(r, "verdict")) {
+    return _pystr(get(r, "verdict", null));
+  }
+  return "";
+}
+
+fn _truthy(v) {
+  if (is_null(v) or v == false) { return false; }
+  if (is_num(v) and v == 0) { return false; }
+  if (is_str(v) and len(v) == 0) { return false; }
+  return true;
+}
+
+fn _num0(v) {
+  # py `x or 0` for numeric fields
+  if (not _truthy(v)) { return 0; }
+  return v;
+}
+
+fn _r4(x) { return round(x * 10000) / 10000; }
+fn _r2(x) { return round(x * 100) / 100; }
+fn _r1(x) { return round(x * 10) / 10; }
+
+fn _tailn(s, n) {
+  let L = len(s);
+  if (L <= n) { return s; }
+  return slice(s, L - n, L);
+}
+
+fn _headn(s, n) {
+  if (len(s) <= n) { return s; }
+  return slice(s, 0, n);
+}
+
+fn _lastn(list, n) {
+  # python list[-n:]
+  if (len(list) <= n) { return list; }
+  return slice(list, len(list) - n, len(list));
+}
+
+fn _isort_t(rows) {
+  # stable sort by r.t asc [py rows.sort
+  # key=t]; non-num t -> 0.
+  for (i in range(1, len(rows))) {
+    let cur = rows[i];
+    let ct = get(cur, "t", 0);
+    if (not is_num(ct)) { ct = 0; }
+    let j = i - 1;
+    while (j >= 0, len(rows) + 1) {
+      let pt = get(rows[j], "t", 0);
+      if (not is_num(pt)) { pt = 0; }
+      if (pt <= ct) { break; }
+      rows[j + 1] = rows[j];
+      j = j - 1;
+    }
+    rows[j + 1] = cur;
+  }
+  return rows;
+}
+
+fn _isort_score(findings) {
+  # stable sort by -score [py findings.sort
+  # key=-f['score']].
+  for (i in range(1, len(findings))) {
+    let cur = findings[i];
+    let cs = get(cur, "score", 0);
+    let j = i - 1;
+    while (j >= 0, len(findings) + 1) {
+      let ps = get(findings[j], "score", 0);
+      if (ps <= cs) { break; }
+      findings[j + 1] = findings[j];
+      j = j - 1;
+    }
+    findings[j + 1] = cur;
+  }
+  return findings;
+}
+
+# ---------------- evidence [py port] --------------
+
+fn evidence(r, src) {
+  let CONTEXT_KEYS = ["index", "population",
+    "population_mode", "stratum",
+    "stratification", "case", "dataset",
+    "window", "domain"];
+  let SKIP_EV = ["t", "lane", "verdict",
+    "row_class", "exposure_grade",
+    "core_version", "stored_at", "why",
+    "score", "age_h", "cls"];
+  let ks = keys(r);
+  let ord = [];
+  for (k in ks) {
+    if (_inlist(CONTEXT_KEYS, k)) { push(ord, k); }
+  }
+  for (k in ks) {
+    if (not _inlist(CONTEXT_KEYS, k)) {
+      push(ord, k);
+    }
+  }
+  let ev = {};
+  for (k in ord) {
+    if (_inlist(SKIP_EV, k)) { continue; }
+    if (slice(k, 0, 1) == "_") { continue; }
+    let v = get(r, k, null);
+    if (is_bool(v)) { continue; }
+    if (is_num(v)) {
+      set(ev, k, _r4(v));
+    } else if (is_str(v) and len(v) <= 100) {
+      set(ev, k, v);
+    } else if (is_dict(v)) {
+      let s = to_json(v);
+      if (len(s) <= 120) {
+        set(ev, k, s);
+      } else {
+        let pairs = [];
+        for (kv in items(v)) {
+          let vv = kv[1];
+          if ((is_num(vv) or is_str(vv))
+              and not is_bool(vv)) {
+            push(pairs, str(kv[0]) + ":" + str(vv));
+          }
+          if (len(pairs) >= 3) { break; }
+        }
+        if (len(pairs) > 0) {
+          set(ev, k,
+              _headn(join(pairs, ","), 118));
+        }
+      }
+    }
+    if (len(keys(ev)) >= 6) { break; }
+  }
+  return {"src": src, "ev": ev};
+}
+
+fn _boring(v) {
+  let BORING_RE = "(?i)\\b(null|pass|correct|nominal|"
+    + "expected|healthy|no.signal|negative|boring|"
+    + "fine)\\b";
+  return re_search(v, BORING_RE) >= 0;
+}
+
+# ---------------- scan [py port] -------------------
+
+fn scan(recent_only) {
+  # BOUNDED-MEMORY port [2026-12-27]: py materializes
+  # every row of every ledger [~1.2GB -> OOM on this
+  # box; py lane itself went stale 10h]. kin split:
+  #   pass1 core_verdict_counts = full-history
+  #     rarity prior, engine-side, no retention
+  #   pass2 core_tail_tagged(2000) = bounded window
+  #     per lane, classified then released.
+  # semantics preserved: ledgers are append-only
+  # time-ordered so recent rows are always a tail
+  # suffix [2000-line window covers 400-recent +
+  # margin; documented bound vs py full-history].
+  let CORRECTION_CLASSES = ["EXCEPTION", "DISCORDANT",
+    "STILL-SICK", "MISS", "BATTERY-FAIL",
+    "KERNEL HASH MISMATCH"];
+  let INTEREST_BOOST = ["RECOVERED",
+    "VERIFIED-CHAOS", "CONCORDANT", "HIT",
+    "chaotic-attractor-present"];
+  let LANE_INVARIANCE_AUDIT = "invariance";
+  let SKIP_LANES = ["notable", "interesting",
+    "doctor", "sysprobe", "pattern_registry"];
+  let AUTO_KILL_VOCAB = ["rapid-kill",
+    "unproven-or-null", "null", "uninformative",
+    "heartbeat"];
+  let AUTO_ENFORCEMENT = ["refused-wall",
+    "refused-data"];
+  let KAPPA = 30.0;
+  let TAIL_WINDOW = 2000;
+  let paths = [];
+  for (path in core_glob("*_rows.jsonl")) {
+    let lane = slice(path, 0,
+                     len(path) - len("_rows.jsonl"));
+    if (_inlist(SKIP_LANES, lane)) { continue; }
+    push(paths, [lane, path]);
+  }
+  push(paths, ["auto_units", "auto_units.jsonl"]);
+
+  # ---- pass 1: verdict priors [no row retention]
+  let lane_data = [];
+  let glob_ctr = {};
+  let glob_tot = 0;
+  for (pp in paths) {
+    let lane = pp[0];
+    let path = pp[1];
+    let res = core_verdict_counts(path);
+    let vc = get(res, "counts", {});
+    let tot = get(res, "total", 0);
+    if (tot == 0) { continue; }
+    push(lane_data, [lane, path, vc, tot]);
+    for (kv in items(vc)) {
+      set(glob_ctr, kv[0],
+          get(glob_ctr, kv[0], 0) + kv[1]);
+    }
+    glob_tot = glob_tot + tot;
+  }
+
+  # ---- pass 2: bounded tail + classify per lane
+  let findings = [];
+  let now = core_now();
+  for (ld in lane_data) {
+    let lane = ld[0];
+    let path = ld[1];
+    let verdicts = ld[2];
+    let total = ld[3];
+    let tj = core_tail_tagged(path, TAIL_WINDOW);
+    let rows = get(tj, "rows", []);
+    if (len(rows) == 0) { continue; }
+    let scan_rows = rows;
+    if (recent_only) {
+      let recent = [];
+      for (r in rows) {
+        let rt = get(r, "t", now);
+        if (not is_num(rt)) { rt = now; }
+        if (now - rt < 86400) { push(recent, r); }
+      }
+      if (len(recent) > 0) {
+        scan_rows = _lastn(recent, 400);
+      } else {
+        scan_rows = _lastn(rows, 20);
+      }
+    }
+    for (r in scan_rows) {
+      let v = _vdisp(r);
+      let rt = get(r, "t", now);
+      if (not is_num(rt)) { rt = now; }
+      let age_h = (now - rt) / 3600.0;
+      let p_glob = get(glob_ctr, v, 0)
+                   / max(glob_tot, 1);
+      let p_loc = get(verdicts, v, 0)
+                  / max(total, 1);
+      let rarity = 1.0
+        - (total / (total + KAPPA)) * p_loc
+        - (KAPPA / (total + KAPPA)) * p_glob;
+      let cls = null;
+      let why = null;
+      let score = 0.0;
+      # ---- branch 1+2: correction / rarity ----
+      let corr = _any_sub(v, CORRECTION_CLASSES);
+      if (not corr and has(r, "error")) {
+        corr = true;
+      }
+      if (not corr and contains(v, "error")) {
+        corr = true;
+      }
+      if (not corr and contains(v, "FAIL")) {
+        corr = true;
+      }
+      if (corr) {
+        let w = v;
+        if (len(w) == 0) {
+          w = _headn(str(get(r, "error", "")), 80);
+        }
+        cls = "CORRECT";
+        why = w;
+        score = 3.0 + rarity;
+      } else if (rarity > 0.85 and len(v) > 0
+                 and v != "NO-VERDICT") {
+        let cr = get(r, "control_ratio", null);
+        let certified = is_num(cr) and cr > 2;
+        let boost = _any_sub(v, INTEREST_BOOST);
+        if (certified and total > 10) {
+          cls = "INTEREST";
+          why = v + " at "
+            + str(get(verdicts, v, 0)) + "/" + str(total)
+            + " lane-frequency, control-certified";
+          score = 2.0 + 2 * rarity
+            + (boost ? 0.5 : 0.0);
+          score = score + min(cr / 10, 2.0);
+        } else if (certified and total >= 3) {
+          cls = "INTEREST";
+          why = v + " [provisional: young lane "
+            + str(total) + " rows], in-row certified";
+          score = 1.5 + rarity
+            + (boost ? 0.5 : 0.0);
+          score = score + min(cr / 10, 2.0);
+        }
+      }
+      # ---- branch 3: replication evidence ----
+      if (cls == null) {
+        let sc = contains(v, "signal-candidate");
+        let pn = _num0(get(r, "persist_n", null));
+        let wc = _num0(get(r, "windows_confirmed",
+                           null));
+        let bo = contains(v, "banked-object");
+        let tr = _num0(get(r, "trapped", null));
+        if ((sc and (pn >= 2 or wc >= 2))
+            or (bo and tr >= 2)) {
+          cls = "INTEREST";
+          why = v + " persist_n=" + str(pn)
+            + " windows_confirmed=" + str(wc)
+            + " trapped=" + str(tr)
+            + " lyapunov="
+            + str(get(r, "lyapunov", null))
+            + " [replication-evidence path]";
+          score = 2.0 + 2 * rarity + 0.5;
+        }
+      }
+      # ---- branch 4: signature rows ----
+      if (cls == null) {
+        let sig = get(r, "signature", null);
+        if (is_str(sig) and len(sig) > 8
+            and not _boring(sig)) {
+          let COMPS = ["honest_benchmark",
+            "benchmark", "null_mean", "null_sd",
+            "null_rate", "p_value", "e_value",
+            "ci95", "control_ratio", "expected"];
+          let comps = [];
+          for (c in COMPS) {
+            if (has(r, c)) { push(comps, c); }
+          }
+          if (len(comps) > 0) {
+            cls = "INTEREST";
+            why = "signature-row ["
+              + _headn(sig, 60) + "] vs "
+              + join(comps, "+")
+              + " -- in-row measured deviation";
+            score = 1.5
+              + 0.3 * min(len(comps), 4);
+          }
+        }
+      }
+      # ---- branch 5: candidate_drain ----
+      if (cls == null and lane == "candidate_drain") {
+        let DM = {
+          "replicated": ["INTEREST",
+            "survived remeasure, replication evidence",
+            2.5],
+          "code-survives": ["INTEREST",
+            "executable law held under counter-test",
+            3.0],
+          "killed-on-remeasure": ["CORRECT",
+            "claimed candidate failed remeasure",
+            3.0],
+          "code-killed": ["CORRECT",
+            "executable law failed counter-test",
+            3.0],
+          "code-demoted": ["CORRECT",
+            "certified law failed prospective re-test",
+            3.0],
+          "conjecture-certified": ["INTEREST",
+            "certified law formalized as falsifiable claim",
+            2.5]};
+        let ent = get(DM, v, null);
+        if (ent != null) {
+          cls = ent[0];
+          score = ent[2] + rarity;
+          why = v + " "
+            + _tailn(str(get(r, "obj", "?")), 40)
+            + " [" + _headn(str(get(r, "detail", "")),
+                           50) + "] -- " + ent[1];
+        }
+      }
+      # ---- branch 6: math_auditor ----
+      if (cls == null and lane == "math_auditor"
+          and (v == "law-deviation"
+               or v == "law-audit-violation"
+               or v == "canon-falsified")) {
+        if (v == "law-deviation") {
+          cls = "INTEREST";
+          score = 3.0 + rarity;
+          why = "law-deviation "
+            + _tailn(str(get(r, "obj", "?")), 30)
+            + " vs " + str(get(r, "law", "?"))
+            + " z=" + str(get(r, "z", null))
+            + " -- specimen breaks certified-law null";
+        } else if (v == "canon-falsified") {
+          cls = "CORRECT";
+          score = 4.0 + rarity;
+          why = "canon-falsified "
+            + _tailn(str(get(r, "obj", "?")), 30)
+            + " r2_now=" + str(get(r, "r2_now", null))
+            + " < margin=" + str(get(r, "margin", null))
+            + " -- ratified claim decayed";
+        } else {
+          cls = "CORRECT";
+          score = 3.0 + rarity;
+          why = "law-audit-violation "
+            + _tailn(str(get(r, "obj", "?")), 30)
+            + " law=" + str(get(r, "law", "?"))
+            + " -- row inconsistent with certified algebra";
+        }
+      }
+      # ---- branch 7: fig8 ----
+      if (cls == null and lane == "fig8"
+          and v == "theorem-verified") {
+        cls = "INTEREST";
+        score = 2.0 + rarity;
+        why = "theorem-verified "
+          + _tailn(str(get(r, "obj", "?")), 30)
+          + " -- figure8 choreography anchor held under "
+          + "positive+negative controls";
+      }
+      # ---- branch 8: coverage_matrix ----
+      if (cls == null and lane == "coverage_matrix"
+          and v == "coverage-gap") {
+        cls = "INTEREST";
+        score = 1.5 + rarity;
+        why = "coverage-gap "
+          + str(get(r, "gap_class", "?")) + " "
+          + _tailn(str(get(r, "obj", "?")), 30)
+          + " -- " + _headn(str(get(r, "detail", "")),
+                           60);
+      }
+      # ---- branch 9: drift_watch data-drift ----
+      if (cls == null and lane == "drift_watch"
+          and v == "data-drift") {
+        cls = "INTEREST";
+        score = 1.5 + rarity;
+        why = "data-drift "
+          + _tailn(str(get(r, "obj", "?")), 30)
+          + " [" + str(get(r, "dataset", "?")) + "]"
+          + " fit=" + str(get(r, "sig_fit", null))
+          + " now=" + str(get(r, "sig_now", null))
+          + " -- law trained on different data than exists now";
+      }
+      # ---- branch 10: drift_watch distribution ----
+      if (cls == null and lane == "drift_watch"
+          and v == "distribution-drift") {
+        cls = "INTEREST";
+        score = 2.0 + rarity;
+        why = "distribution-drift "
+          + _tailn(str(get(r, "obj", "?")), 30)
+          + " [" + str(get(r, "worst_kind", "?"))
+          + ":" + str(get(r, "worst_feature", "?"))
+          + "] z=" + str(get(r, "worst_z", null))
+          + " sdlog=" + str(get(r, "worst_sd_log",
+                               null))
+          + " -- feature moments shifted vs fit-time "
+          + "[data_sig cannot see this]";
+      }
+      # ---- branch 11: scan_cost ----
+      if (cls == null and lane == "scan_cost"
+          and v == "scan-cost") {
+        cls = "INTEREST";
+        score = 1.5 + rarity;
+        why = "scan-cost " + str(get(r, "flag", "?"))
+          + " " + str(get(r, "obj", "?"))
+          + " -- tail4k="
+          + str(_r2(_num0(get(r, "tail4k_bytes",
+                               null)) / 1000000.0))
+          + "MB rows=" + str(get(r, "rows", null))
+          + " bpd=" + str(get(r, "bytes_per_day",
+                              null))
+          + " -- consumer parse cost compounding";
+      }
+      # ---- branch 12: invariance ----
+      if (cls == null and lane == LANE_INVARIANCE_AUDIT
+          and v == "invariance-flag") {
+        cls = "INTEREST";
+        score = 2.0 + rarity;
+        why = "invariance-flag "
+          + str(get(r, "flag", "?")) + " on "
+          + _tailn(str(get(r, "obj", "?")), 30)
+          + " [r2_now=" + str(get(r, "r2_now", null))
+          + "] -- law survives statistics but fails "
+          + "a null transform";
+      }
+      # ---- branch 13: auto kill-machine ----
+      if (cls == null and lane == "auto"
+          and len(v) > 0 and rarity > 0.5) {
+        if (_any_sub(v, AUTO_ENFORCEMENT)) {
+          cls = "INTEREST";
+          why = "enforcement refusal -- gate fired on a "
+            + "cartridge [audit machinery is the control]";
+          score = 2.0 + 2 * rarity;
+        } else if (not _any_sub(v, AUTO_KILL_VOCAB)) {
+          cls = "INTEREST";
+          why = v + " outside auto kill-vocab -- "
+            + "survived or behaved unexpectedly";
+          score = 2.0 + 2 * rarity;
+        }
+      }
+      # ---- branch 14: auto_units ----
+      if (cls == null and lane == "auto_units") {
+        let g = get(r, "grade", null);
+        if (v == "auto-unit-graded"
+            and (g == "good" or g == "fine")) {
+          cls = "INTEREST";
+          why = "auto unit graded " + str(g)
+            + " -- non-bad outcome [worker-floor probe]";
+          score = 2.0 + rarity;
+        } else if (v == "auto-unit-unfit"
+                   or v == "auto-unit-failed"
+                   or v == "auto-proposal") {
+          cls = "INTEREST";
+          why = v + " -- auto-tier deviation, analyst "
+            + "review queue";
+          score = 1.5 + rarity;
+        }
+      }
+      # ---- boring bias ----
+      if (cls == "INTEREST" and _boring(v)) {
+        score = score * 0.85;
+        why = why + " [correct-or-boring: -15% bias]";
+      }
+      if (cls != null) {
+        let src = path + ":"
+          + str(get(r, "_ln", "?"));
+        let f = {"lane": lane, "cls": cls,
+                 "verdict": v,
+                 "score": _r2(score),
+                 "why": why,
+                 "age_h": _r1(age_h),
+                 "t": get(r, "t", 0)};
+        let evd = evidence(r, src);
+        set(f, "src", get(evd, "src", src));
+        set(f, "ev", get(evd, "ev", {}));
+        push(findings, f);
+      }
+    }
+  }
+  return {"findings": findings,
+          "n_lanes": len(lane_data),
+          "glob_tot": glob_tot};
+}
+
+# ---------------- scan_gaps [py port] --------------
+
+fn scan_gaps() {
+  let findings = [];
+  let STALE_H = 24.0;
+  let now = core_now();
+  let approved = [];
+  let txt = load("approved_lanes.txt");
+  if (is_err(txt)) { return findings; }
+  for (ln in split(txt, "\n")) {
+    let s = strip(ln);
+    # py checks l.startswith('#') on the RAW line
+    # [leading-space comments slip through --
+    # bug-compatible].
+    if (len(s) > 0 and slice(ln, 0, 1) != "#") {
+      push(approved, s);
+    }
+  }
+  let decl = core_declared_ledgers(approved);
+  for (lane in approved) {
+    let ledgers = get(decl, lane, []);
+    if (len(ledgers) == 0) {
+      push(findings, {
+        "lane": lane, "cls": "GAP",
+        "verdict": "GAP-NO-LEDGER", "score": 5.0,
+        "why": "approved lane writes no .jsonl ledger "
+          + "-- invisible to every downstream scan",
+        "age_h": -1.0, "t": 0.0,
+        "ev": {"src": lane + ".py", "ev": {}}});
+      continue;
+    }
+    let newest = 0.0;
+    for (led in ledgers) {
+      # last-valid-row approximation: tail 200
+      # lines, take last parsed [bound documented
+      # in header].
+      let tj = core_tail_jsonl(led, 200);
+      let trows = get(tj, "rows", []);
+      let row_t = 0.0;
+      let led_saw = len(trows) > 0;
+      if (led_saw) {
+        let r = trows[len(trows) - 1];
+        let tv = get(r, "t", null);
+        if (not _truthy(tv)) {
+          tv = get(r, "ts", null);
+        }
+        row_t = core_parse_t(tv);
+      }
+      if (row_t == 0.0 and led_saw) {
+        let mt = core_mtime(led);
+        if (is_num(mt)) { row_t = mt; }
+      }
+      if (row_t > newest) { newest = row_t; }
+    }
+    if (newest == 0.0) {
+      push(findings, {
+        "lane": lane, "cls": "GAP",
+        "verdict": "GAP-NO-LEDGER", "score": 5.0,
+        "why": "ledger(s) " + join(ledgers, ",")
+          + " exist but hold no rows -- lane emits "
+          + "nothing",
+        "age_h": -1.0, "t": 0.0,
+        "ev": {"src": join(ledgers, ","), "ev": {}}});
+    } else {
+      let age_h = (now - newest) / 3600.0;
+      if (age_h > STALE_H) {
+        push(findings, {
+          "lane": lane, "cls": "GAP",
+          "verdict": "GAP-STALE",
+          "score": _r2(3.0 + min(age_h / 48, 2.0)),
+          "why": "no ledger row in "
+            + str(_r0(age_h)) + "h ["
+            + join(ledgers, ",")
+            + "] -- coverage hole, not a deviation",
+          "age_h": _r1(age_h), "t": newest,
+          "ev": {"src": join(ledgers, ","),
+                 "ev": {"last_t": newest}}});
+      }
+    }
+  }
+  return findings;
+}
+
+fn _r0(x) { return round(x); }
+
+# ---------------- healing_filter [py port] ---------
+
+fn healing_filter(findings) {
+  # BOUNDED-MEMORY port [2026-12-27]: py caches
+  # every CORRECT lane's FULL row set forever.
+  # kin groups findings by lane, loads each
+  # lane's rows once via core_read_jsonl,
+  # evaluates, releases -- peak memory = one
+  # lane's rows, not the union.
+  let live = [];
+  let healed = [];
+  let FAILMARK = ["fail", "error", "demot",
+    "artifact", "kill", "stupid", "corrupt",
+    "dead"];
+  # group CORRECT findings by lane, preserve
+  # order within lane [stable]
+  let lanes = [];
+  let by_lane = {};
+  for (f in findings) {
+    if (get(f, "cls", null) != "CORRECT") {
+      push(live, f);
+      continue;
+    }
+    let lane = get(f, "lane", "");
+    if (not has(by_lane, lane)) {
+      set(by_lane, lane, []);
+      push(lanes, lane);
+    }
+    let arr = get(by_lane, lane);
+    push(arr, f);
+  }
+  for (lane in lanes) {
+    let fs = get(by_lane, lane);
+    # lane rows: py globs {lane}*_rows.jsonl,
+    # extends parsed rows until FIRST bad
+    # line per file [prefix kept].
+    let rows = [];
+    for (path in sort(core_glob(
+        lane + "*_rows.jsonl"))) {
+      let raw = load(path);
+      if (is_err(raw)) { continue; }
+      for (ln in split(raw, "\n")) {
+        if (len(strip(ln)) == 0) { continue; }
+        let r = json_parse(ln);
+        if (is_err(r)) { break; }
+        if (is_dict(r)) { push(rows, r); }
+      }
+    }
+    _isort_t(rows);
+    for (f in fs) {
+      if (len(rows) == 0) {
+        push(live, f);
+        continue;
+      }
+      let evd = get(f, "ev", {});
+      let inner = {};
+      if (is_dict(evd)) {
+        inner = get(evd, "ev", {});
+      }
+      if (not is_dict(inner)) { inner = {}; }
+      let obj = get(inner, "obj", null);
+      if (not _truthy(obj)) {
+        obj = get(inner, "file", null);
+      }
+      let fail_v = _pystr(get(f, "verdict", ""));
+      let newest = null;
+      if (_truthy(obj)) {
+        let sobj = _pystr(obj);
+        let same = [];
+        for (r in rows) {
+          let ov = get(r, "obj", null);
+          if (not _truthy(ov)) {
+            ov = get(r, "file", null);
+          }
+          let ovs = "";
+          if (_truthy(ov)) { ovs = _pystr(ov); }
+          if (ovs == sobj) { push(same, r); }
+        }
+        if (len(same) > 0) {
+          newest = same[len(same) - 1];
+        }
+      } else {
+        newest = rows[len(rows) - 1];
+      }
+      let newest_v = "";
+      if (newest != null) {
+        newest_v = _pystr(get(newest, "verdict", ""));
+      }
+      let failing = false;
+      let lv = lower(newest_v);
+      for (m in FAILMARK) {
+        if (contains(lv, m)) { failing = true; }
+      }
+      if (newest != null and newest_v != fail_v
+          and not failing) {
+        set(f, "healed_by", _headn(newest_v, 40));
+        push(healed, f);
+      } else {
+        push(live, f);
+      }
+    }
+    # rows released here [next lane iteration]
+    rows = [];
+  }
+  # NOTE: live order = non-CORRECT findings first
+  # (encounter order), then CORRECT per-lane groups.
+  # py preserves global encounter order; order only
+  # matters pre-sort [caller sorts by -score, ties
+  # stable] -- divergence bounded to score ties.
+  return {"live": live, "healed": healed};
+}
+
+# ---------------- verification trove [py port] -----
+
+fn scan_verification_ledger() {
+  let findings = [];
+  let res = core_read_jsonl("verification_ledger.jsonl");
+  # py: strict list-comp -- any bad line -> [].
+  if (get(res, "malformed", 0) > 0) {
+    return findings;
+  }
+  let rows = get(res, "rows", []);
+  let latest = {};
+  let rest = [];
+  for (r in rows) {
+    let f = get(r, "file", null);
+    if (not _truthy(f)) {
+      push(rest, r);
+      continue;
+    }
+    let fk = _pystr(f);
+    if ((not has(latest, fk))
+        or get(r, "t", 0) > get(latest[fk], "t", 0)) {
+      set(latest, fk, r);
+    }
+  }
+  for (kv in items(latest)) {
+    push(rest, kv[1]);
+  }
+  rows = rest;
+  let CLASSES = ["chaotic-attractor-present",
+    "marginal-zero", "VERIFIED-CHAOS",
+    "contracting-verified"];
+  let vc = {};
+  let vorder = [];
+  for (r in rows) {
+    let vv = get(r, "verdict", null);
+    let k = is_null(vv) ? "\x00None" : _pystr(vv);
+    if (not has(vc, k)) {
+      set(vc, k, 0);
+      push(vorder, k);
+    }
+    set(vc, k, get(vc, k, 0) + 1);
+  }
+  let total = 0;
+  for (kv in items(vc)) { total = total + kv[1]; }
+  let now = core_now();
+  for (r in rows) {
+    let vv = get(r, "verdict", null);
+    let vs = is_null(vv) ? "" : _pystr(vv);
+    if (not _inlist(CLASSES, vs)) { continue; }
+    let vk = is_null(vv) ? "\x00None" : _pystr(vv);
+    let rarity = 1.0 - get(vc, vk, 0) / max(total, 1);
+    let rt = get(r, "t", now);
+    if (not is_num(rt)) { rt = now; }
+    let age_h = (now - rt) / 3600.0;
+    let score = 2.0 + 2 * rarity;
+    if (vs == "marginal-zero") { score = score + 1.5; }
+    let l1 = get(r, "l1", null);
+    if (is_num(l1) and l1 > 0.5) {
+      score = score + min(l1 / 5, 1.0);
+    }
+    let ev_fields = {};
+    for (kv in items(r)) {
+      let k = kv[0];
+      let val = kv[1];
+      if (k == "t" or k == "verdict" or k == "_ln") {
+        continue;
+      }
+      if ((is_num(val) or is_str(val))
+          and not is_bool(val)) {
+        set(ev_fields, k, val);
+      }
+    }
+    let fn_ = _headn(str(get(r, "file", "?")), 40);
+    push(findings, {
+      "lane": "verification", "cls": "INTEREST",
+      "verdict": vs,
+      "score": _r2(score),
+      "why": "certified specimen " + fn_
+        + " [" + str(get(vc, vk, 0)) + "/" + str(total)
+        + " class-frequency]",
+      "age_h": _r1(age_h), "t": get(r, "t", 0),
+      "ev": {"src": "verification_ledger.jsonl",
+             "ev": ev_fields}});
+  }
+  return findings;
+}
+
+# ---------------- neural verify [py port] ---------
+
+fn scan_neural_verify() {
+  let findings = [];
+  let res = core_read_jsonl("neural_verify_detail.jsonl");
+  if (get(res, "malformed", 0) > 0) {
+    return findings;
+  }
+  let all_rows = get(res, "rows", []);
+  let rows = _lastn(all_rows, 4000);
+  let latest = {};
+  let lorder = [];
+  for (r in rows) {
+    let w = get(r, "w", null);
+    if (not _truthy(w)) { continue; }
+    let wk = _pystr(w);
+    if ((not has(latest, wk))
+        or get(r, "t", 0) > get(latest[wk], "t", 0)) {
+      if (not has(latest, wk)) {
+        push(lorder, wk);
+      }
+      set(latest, wk, r);
+    }
+  }
+  let vals = [];
+  for (wk in lorder) { push(vals, latest[wk]); }
+  let n_ref = 0;
+  let n_weak = 0;
+  for (r in vals) {
+    let vv = _pystr(get(r, "verdict", ""));
+    if (vv == "REFUTED") { n_ref = n_ref + 1; }
+    if (vv == "WEAKENED") { n_weak = n_weak + 1; }
+  }
+  let now = core_now();
+  for (r in vals) {
+    let v = _pystr(get(r, "verdict", ""));
+    let lb = get(r, "lam_bank", null);
+    let ln_ = get(r, "lam_now", null);
+    let num = is_num(lb) and is_num(ln_)
+      and not is_bool(lb) and not is_bool(ln_);
+    let drift = null;
+    if (num) { drift = abs(ln_ - lb); }
+    let flip = num and lb * ln_ < 0;
+    let cls = null;
+    let score = 0.0;
+    let why = null;
+    if (v == "REFUTED" or v == "WEAKENED") {
+      cls = "CORRECT";
+      why = v + " banked specimen "
+        + _tailn(str(get(r, "w", "?")), 34)
+        + " lam " + str(lb) + "->" + str(ln_)
+        + " -- re-verification failed";
+      score = 3.5;
+    } else if (v == "CONFIRMED"
+               and ((drift != null and drift > 0.15)
+                    or flip)) {
+      cls = "INTEREST";
+      why = "CONFIRMED with extreme drift lam "
+        + str(lb) + "->" + str(ln_)
+        + " [|d|=" + str(_r3(drift)) + "]"
+        + " -- boundary case";
+      score = 2.0 + min(drift, 1.0);
+    }
+    if (cls == null) { continue; }
+    let rt = get(r, "t", now);
+    if (not is_num(rt)) { rt = now; }
+    let age_h = (now - rt) / 3600.0;
+    why = why + " [trove: " + str(n_ref) + " REFUTED + "
+      + str(n_weak) + " WEAKENED of " + str(len(vals))
+      + " superseded]";
+    let ev_fields = {};
+    for (kv in items(r)) {
+      let k = kv[0];
+      let val = kv[1];
+      if (k == "t" or k == "verdict" or k == "index"
+          or k == "_ln") {
+        continue;
+      }
+      if ((is_num(val) or is_str(val))
+          and not is_bool(val)) {
+        set(ev_fields, k, val);
+      }
+    }
+    push(findings, {
+      "lane": "neural_verify", "cls": cls,
+      "verdict": v, "score": _r2(score),
+      "why": why, "age_h": _r1(age_h),
+      "t": get(r, "t", 0),
+      "ev": {"src": "neural_verify_detail.jsonl",
+             "ev": ev_fields}});
+  }
+  return findings;
+}
+
+fn _r3(x) { return round(x * 1000) / 1000; }
+
+# ---------------- main --------------------------------
+
+fn main(args) {
+  let retro = false;
+  for (a in args) {
+    if (a == "--retro") { retro = true; }
+  }
+  let sc = scan(not retro);
+  let findings = get(sc, "findings", []);
+  let nf = [];
+  for (f in findings) { push(nf, f); }
+  let gaps = scan_gaps();
+  for (f in gaps) { push(nf, f); }
+  if (retro) {
+    let trove = scan_verification_ledger();
+    for (f in trove) { push(nf, f); }
+  }
+  let nv = scan_neural_verify();
+  for (f in nv) { push(nf, f); }
+  let n_raw = len(nf);
+  let hf = healing_filter(nf);
+  let live = get(hf, "live", []);
+  let healed = get(hf, "healed", []);
+  _isort_score(live);
+  let out = {"findings": live,
+             "n_raw": n_raw,
+             "n_live": len(live),
+             "n_healed": len(healed),
+             "n_lanes": get(sc, "n_lanes", 0),
+             "glob_tot": get(sc, "glob_tot", 0),
+             "mode": retro ? "retro" : "fresh"};
+  # shadow evidence row [advisory, never gates]
+  core_emit_row("verdict_noticer_kin_rows.jsonl", {
+    "t": core_now(),
+    "lane": "verdict_noticer_kin",
+    "verdict": "KIN-SCANNED",
+    "n_findings": len(live),
+    "n_healed": len(healed),
+    "mode": retro ? "retro" : "fresh",
+    "index": {"context": "interestingness-surveillance",
+              "scale": "ledger-scan",
+              "objective": "kin judgment half of "
+                + "verdict_noticer split port"},
+    "row_class": "measurement",
+    "exposure_grade": "immune"});
+  return out;
+}

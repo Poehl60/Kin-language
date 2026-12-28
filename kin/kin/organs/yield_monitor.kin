@@ -1,0 +1,322 @@
+# yield_monitor.kin -- kin port of yield_monitor.py
+# [Wave A conversion 2026-12-26]. STARTS-NOT-WORK
+# detector: joins lane_exec telemetry + per-lane ledger
+# windows + entrypoint AST check, classifies sterile
+# verdicts. ALL judgment in kin; engine room does IO,
+# json parse, window slice, verdict histogram, AST
+# entrypoint scan, registry resolution [core_window_
+# verdicts / core_entrypoint_map / core_lane_ledgers].
+#
+# emit: yield_monitor_kin_rows.jsonl [shadow phase;
+# python keeps yield_rows.jsonl] + lane_keepalive_rows
+# .jsonl heartbeat [same ledger, enriched shape].
+#
+# parity notes vs python:
+#  - window slice + histogram semantics mirrored in
+#    core_window_verdicts [backward t-scan, parse-fail
+#    boundary, saw_t, tail200 approx path]
+#  - dedupe: python hashes lane .py + row; kin sigs on
+#    census content only -- identical inputs give
+#    identical heartbeat/emit decisions; a code-change-
+#    with-identical-census edge emits full row where
+#    python heartbeats [cosmetic ledger delta only]
+#  - approx path skips json-malformed '{' lines python
+#    would crash on [safer, noted]
+#  - keepalive via core_emit_row carries estate
+#    enrichment fields python's raw write lacks
+
+use "../core/kin_util.kin";
+
+fn _housekeeping(v) {
+  # str(verdict).lower() housekeeping rules --
+  # exact -> prefix -> suffix -> substr, python order
+  let s = lower(str(v));
+  if (len(s) == 0) { return true; }
+  let EXACT = ["noop", "no-op", "idle", "busy",
+               "heartbeat"];
+  for (e in EXACT) {
+    if (s == e) { return true; }
+  }
+  if (starts(s, "heartbeat")) { return true; }
+  let SUFFIX = ["-cadence", "-idle", "-busy",
+                "-unavailable", "-error", "-failed",
+                "-fail", "-noop", "-deferred", "-call",
+                "-running", "-rejected", "-skipped",
+                "-suppressed", "-unchanged"];
+  for (x in SUFFIX) {
+    if (ends(s, x)) { return true; }
+  }
+  let SUBSTR = ["suppress", "unchanged", "no-change",
+                "llm-cadence", "cadence"];
+  for (x in SUBSTR) {
+    if (contains(s, x)) { return true; }
+  }
+  return false;
+}
+
+fn _approved_lanes() {
+  let raw = load("approved_lanes.txt");
+  if (is_err(raw)) { return []; }
+  let lines = split(raw, "\n");
+  let out = [];
+  for (l in lines) {
+    let s = strip(l);
+    if (len(s) > 0 and not starts(s, "#")) {
+      push(out, s);
+    }
+  }
+  return out;
+}
+
+fn _exec_stats(cutoff) {
+  # lane -> {starts, busy_s} inside window + telemetry
+  # span_hours over ALL rows [python tmin/tmax order]
+  let tl = core_tail_jsonl("lane_exec_rows.jsonl",
+                           100000);
+  if (is_err(tl)) {
+    return {"stats": {}, "span_h": 0};
+  }
+  let rows = get(tl, "rows");
+  let stats = {};
+  let tmin = null;
+  let tmax = 0;
+  for (r in rows) {
+    if (get(r, "kind") != "lane-exec") { continue; }
+    let t = get(r, "t");
+    if (is_num(t)) {
+      if (is_null(tmin) or t < tmin) { tmin = t; }
+      if (t > tmax) { tmax = t; }
+      if (t >= cutoff) {
+        let lane = get(r, "lane");
+        if (is_str(lane) and len(lane) > 0) {
+          if (not has(stats, lane)) {
+            set(stats, lane, {"starts": 0,
+                              "busy_s": 0});
+          }
+          let s = get(stats, lane);
+          let inv = get(r, "invocations");
+          let bs = get(r, "busy_s");
+          let iv = 0;
+          if (is_num(inv)) { iv = inv; }
+          let bv = 0;
+          if (is_num(bs)) { bv = bs; }
+          set(s, "starts", get(s, "starts") + iv);
+          set(s, "busy_s", get(s, "busy_s") + bv);
+        }
+      }
+    }
+  }
+  let span_h = 0;
+  if (not is_null(tmin)) {
+    span_h = (tmax - tmin) / 3600;
+  }
+  return {"stats": stats, "span_h": span_h};
+}
+
+fn _ledger_stats(led, cutoff) {
+  # hist -> counts. judgment: _housekeeping per tag,
+  # weighted by multiplicity. call_rows derived from
+  # tags [endswith -call or 'call' in first 12 chars].
+  let w = core_window_verdicts(led, cutoff);
+  if (is_err(w)) {
+    return {"rows": 0, "yield_rows": 0,
+            "housekeeping": 0, "xport_fail": 0,
+            "call_rows": 0, "t_approx": false};
+  }
+  let out = {"rows": get(w, "rows"),
+             "yield_rows": 0, "housekeeping": 0,
+             "xport_fail": get(w, "xport_fail"),
+             "call_rows": 0, "t_approx": false};
+  let hist = get(w, "hist");
+  for (tag in keys(hist)) {
+    let n = get(hist, tag);
+    if (_housekeeping(tag)) {
+      set(out, "housekeeping",
+          get(out, "housekeeping") + n);
+    } else {
+      set(out, "yield_rows",
+          get(out, "yield_rows") + n);
+    }
+    if (ends(tag, "-call")
+        or contains(slice(tag, 0, 12), "call")) {
+      set(out, "call_rows",
+          get(out, "call_rows") + n);
+    }
+  }
+  if (not get(w, "saw_t")
+      and get(w, "window_lines") > 0) {
+    # no-t approximation path [python parity]
+    set(out, "t_approx", true);
+    let wl = get(w, "window_lines");
+    let rows_n = wl;
+    if (rows_n > 200) { rows_n = 200; }
+    set(out, "rows", rows_n);
+    let y = 0;
+    let tail = get(w, "tail200");
+    for (tag in tail) {
+      if (not _housekeeping(tag)) { y = y + 1; }
+    }
+    set(out, "yield_rows", y);
+    set(out, "housekeeping", rows_n - y);
+  }
+  return out;
+}
+
+fn _classify(starts, ls) {
+  if (starts <= 0) { return "NO-EXEC"; }
+  if (get(ls, "rows") == 0) { return "STERILE-NOOUTPUT"; }
+  if (get(ls, "yield_rows") == 0) {
+    if (get(ls, "xport_fail") > 0) {
+      return "STERILE-TRANSIENT";
+    }
+    return "STERILE-HOUSEKEEP";
+  }
+  return "OK";
+}
+
+fn main(args) {
+  let OUT = "yield_monitor_kin_rows.jsonl";
+  let KA = "lane_keepalive_rows.jsonl";
+  let STATE = "yield_monitor_state.json";
+  let WINDOW_S = 7 * 86400;
+  let INDEX = {"context": "yield-monitor",
+               "scale": "lane-sterility",
+               "objective": "starts-not-work-detection"};
+
+  let now = core_now();
+  let cutoff = now - WINDOW_S;
+
+  let es = _exec_stats(cutoff);
+  let exec_stats = get(es, "stats");
+  let exec_span_h = get(es, "span_h");
+  let exec_mature = exec_span_h >= 24;
+
+  let lanes = _approved_lanes();
+  let ledgers = core_lane_ledgers(lanes);
+  let entry = core_entrypoint_map(lanes);
+
+  let findings = [];
+  let n_ok = 0;
+  let n_sterile = 0;
+  let n_noexec = 0;
+  let n_noentry = 0;
+
+  for (lane in lanes) {
+    let ex = {"starts": 0, "busy_s": 0};
+    if (has(exec_stats, lane)) {
+      ex = get(exec_stats, lane);
+    }
+    let led = get(ledgers, lane);
+    if (is_null(led)) {
+      led = lane + "_rows.jsonl";
+    }
+    let ls = _ledger_stats(led, cutoff);
+    let verdict = "OK";
+    if (get(entry, lane) == false) {
+      verdict = "NO-ENTRYPOINT";
+      n_noentry = n_noentry + 1;
+    } else {
+      verdict = _classify(get(ex, "starts"), ls);
+      if (verdict == "OK") {
+        n_ok = n_ok + 1;
+      } else if (verdict == "NO-EXEC") {
+        n_noexec = n_noexec + 1;
+        if (not exec_mature) { continue; }
+      } else {
+        n_sterile = n_sterile + 1;
+      }
+    }
+    if (verdict != "OK") {
+      push(findings, {"lane": lane, "verdict": verdict,
+        "starts": get(ex, "starts"),
+        "busy_s": round(get(ex, "busy_s"), 1),
+        "rows": get(ls, "rows"),
+        "yield_rows": get(ls, "yield_rows"),
+        "housekeeping": get(ls, "housekeeping"),
+        "xport_fail": get(ls, "xport_fail"),
+        "call_rows": get(ls, "call_rows"),
+        "t_approx": get(ls, "t_approx"),
+        "window_d": WINDOW_S // 86400,
+        "note": "advisory -- analyst judges; signature-"
+                + "guarded gens are sterile-by-design"
+                + " when inputs unchanged; never"
+                + " auto-throttles"});
+    }
+  }
+
+  # census row [dedupe-equivalent: content sig in state]
+  let census = {"obj": "census",
+                "verdict": "yield-census",
+                "n_lanes": len(lanes), "n_ok": n_ok,
+                "n_sterile": n_sterile, "n_noexec": n_noexec,
+                "n_noentry": n_noentry,
+                "exec_span_h": round(exec_span_h, 1),
+                "exec_mature": exec_mature,
+                "window_d": WINDOW_S // 86400,
+                "index": INDEX};
+  let sig = to_json(census);
+  let prev = "";
+  let sraw = load(STATE);
+  if (not is_err(sraw)) {
+    let st = json_parse(sraw);
+    if (is_dict(st)) { prev = str(get(st, "sig")); }
+  }
+  if (sig == prev) {
+    let hrow = {"t": now, "verdict": "heartbeat-no-change",
+                "note": "identical measurement [pattern-16"
+                        + " dedupe]",
+                "index": INDEX};
+    let he = core_emit_row(OUT, hrow);
+    if (is_err(he)) { return {"error": reason(he)}; }
+  } else {
+    let crow = {"t": now};
+    for (k in keys(census)) {
+      set(crow, k, get(census, k));
+    }
+    let ce = core_emit_row(OUT, crow);
+    if (is_err(ce)) { return {"error": reason(ce)}; }
+    let sv = save(STATE, to_json({"sig": sig}));
+    if (is_err(sv)) { return {"error": reason(sv)}; }
+  }
+
+  for (f in findings) {
+    let fr = {"t": now};
+    for (k in keys(f)) { set(fr, k, get(f, k)); }
+    set(fr, "index", INDEX);
+    let fe = core_emit_row(OUT, fr);
+    if (is_err(fe)) { return {"error": reason(fe)}; }
+  }
+
+  # keepalive [same ledger, enriched shape]
+  let krow = {"kind": "lane-keepalive",
+              "lane": "yield_monitor",
+              "status": "OK-OUTPUT", "t": now,
+              "verdict": "OK-OUTPUT",
+              "index": INDEX,
+              "detail": {"n_lanes": len(lanes),
+                         "n_ok": n_ok,
+                         "n_sterile": n_sterile,
+                         "n_flags": len(findings)}};
+  let ke = core_emit_row(KA, krow);
+  if (is_err(ke)) { return {"error": reason(ke)}; }
+
+  print("[yield_monitor.kin] lanes=" + str(len(lanes))
+        + " ok=" + str(n_ok) + " sterile=" + str(n_sterile)
+        + " noexec=" + str(n_noexec)
+        + " noentry=" + str(n_noentry)
+        + " flags=" + str(len(findings)));
+  let show = len(findings);
+  if (show > 20) { show = 20; }
+  for (i in range(show)) {
+    let f = findings[i];
+    print("  [" + str(get(f, "verdict")) + "] "
+          + str(get(f, "lane")) + ": starts="
+          + str(get(f, "starts")) + " rows="
+          + str(get(f, "rows")) + " yield="
+          + str(get(f, "yield_rows")) + " xfail="
+          + str(get(f, "xport_fail")));
+  }
+  return {"lanes": len(lanes), "ok": n_ok,
+          "sterile": n_sterile, "noexec": n_noexec,
+          "noentry": n_noentry, "flags": len(findings)};
+}

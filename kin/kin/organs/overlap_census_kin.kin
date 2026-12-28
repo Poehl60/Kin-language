@@ -1,0 +1,307 @@
+# overlap_census_kin.kin -- kin port of
+# overlap_census.py [Wave C port #1, 2026-12-27].
+#
+# function-level overlap audit of approved lanes:
+# lane -> {ledgers, kernel calls, inputs, verdict
+# vocab} -> pairwise overlap scoring.
+# verdicts: DISTINCT / COUPLED /
+# OVERLAP-CANDIDATE / REDUNDANT-SUSPECT /
+# UNMAPPED. read-only, propose-dont-apply.
+#
+# engine-room edge: core_lane_profile(lane) --
+# delegates to overlap_census.lane_profile
+# VERBATIM [AST walk + lane_registry +
+# declared_ledgers stay python-side; sets ->
+# sorted lists]. kin owns ALL set-logic and
+# judgment: jaccard, score_pair,
+# redundant_suspect, selftest.
+#
+# faithful-port notes:
+#   * stream_vocab -> core_tail_jsonl(path,500)
+#     verdict-string set [MAX_LEDGER_ROWS=500
+#     parity; byte-window approx documented]
+#   * sets -> dict-membership kin-side
+#   * selftest synthetic profiles ported
+#     verbatim
+#   * emit_or_heartbeat -> core_dedupe_emit,
+#     shadow ledger overlap_census_kin_rows
+#
+# advisory census only -- never gates.
+
+fn _set_of(lst) {
+  let d = {};
+  for (x in lst) { set(d, x, true); }
+  return d;
+}
+
+fn _inter(a, b) {
+  # sorted-list intersection -> sorted list
+  let db = _set_of(b);
+  let out = [];
+  for (x in a) {
+    if (has(db, x) and not (x in out)) {
+      push(out, x);
+    }
+  }
+  return sort(out);
+}
+
+fn _union_sz(a, b) {
+  let d = _set_of(a);
+  for (x in b) { set(d, x, true); }
+  let n = 0;
+  for (k in keys(d)) { n = n + 1; }
+  return n;
+}
+
+fn _jaccard(a, b) {
+  # a,b sorted lists -> |a&b|/|a u b|; both
+  # empty -> 0.0 [python parity]
+  let inter = len(_inter(a, b));
+  let uni = _union_sz(a, b);
+  if (uni == 0) { return 0.0; }
+  return inter / uni;
+}
+
+fn _stream_vocab(ledger_path) {
+  # last-500 verdict vocabulary -> dict set
+  # [overlap_census.stream_vocab parity]
+  let res = core_tail_jsonl(ledger_path, 500);
+  if (is_err(res)) { return {}; }
+  let vocab = {};
+  for (r in get(res, "rows", [])) {
+    let v = str(get(r, "verdict", ""));
+    if (len(v) > 0) { set(vocab, v, true); }
+  }
+  return vocab;
+}
+
+fn _keys_list(d) {
+  return sort(keys(d));
+}
+
+fn score_pair(pa, pb) {
+  # -> [verdict, evidence] -- overlap_census.
+  # score_pair faithful port
+  let la = get(pa, "ledgers", []);
+  let lb = get(pb, "ledgers", []);
+  let ka = get(pa, "kernel_calls", []);
+  let kb = get(pb, "kernel_calls", []);
+  let ia = get(pa, "inputs", []);
+  let ib = get(pb, "inputs", []);
+  let da = get(pa, "defs", []);
+  let db_ = get(pb, "defs", []);
+  let shared_ledgers = _inter(la, lb);
+  let shared_kernel = _inter(ka, kb);
+  let shared_inputs = _inter(ia, ib);
+  let def_j = _jaccard(da, db_);
+  if (len(shared_ledgers) > 0 and
+      (len(shared_kernel) > 0 or def_j > 0.5)) {
+    return ["OVERLAP-CANDIDATE",
+      {"shared_ledgers": shared_ledgers,
+       "shared_kernel": len(shared_kernel),
+       "def_j": round(def_j, 2),
+       "shared_inputs": len(shared_inputs)}];
+  }
+  if (len(shared_kernel) > 0 and def_j > 0.6) {
+    return ["OVERLAP-CANDIDATE",
+      {"shared_kernel": shared_kernel[0:8],
+       "def_j": round(def_j, 2),
+       "note": "near-identical consume+def "
+               + "profile"}];
+  }
+  if (len(shared_ledgers) > 0 or
+      len(shared_kernel) > 0 or
+      len(shared_inputs) > 0) {
+    let sl = shared_ledgers;
+    if (len(sl) > 4) { sl = sl[0:4]; }
+    return ["COUPLED",
+      {"shared_ledgers": sl,
+       "shared_kernel": len(shared_kernel),
+       "shared_inputs": len(shared_inputs),
+       "note": "shared sink/pipeline -- no "
+               + "function overlap"}];
+  }
+  return ["DISTINCT", {}];
+}
+
+fn _slice_n(lst, n) {
+  if (len(lst) <= n) { return lst; }
+  return lst[0:n];
+}
+
+fn redundant_suspect(pa, pb) {
+  # -> suspect dict or null -- overlap_census.
+  # redundant_suspect faithful port. shared
+  # ledgers excluded from BOTH vocab sets
+  # [producer/consumer self-conviction repair]
+  let la = get(pa, "ledgers", []);
+  let lb = get(pb, "ledgers", []);
+  let shared_l = _inter(la, lb);
+  if (len(shared_l) == 0) { return null; }
+  let ka = get(pa, "kernel_calls", []);
+  let kb = get(pb, "kernel_calls", []);
+  let kern_j = _jaccard(ka, kb);
+  if (kern_j < 0.5) { return null; }
+  let va = {};
+  let vb = {};
+  let shared_set = _set_of(shared_l);
+  for (led in la) {
+    if (not has(shared_set, led)) {
+      let v = _stream_vocab(led);
+      for (x in keys(v)) { set(va, x, true); }
+    }
+  }
+  for (led in lb) {
+    if (not has(shared_set, led)) {
+      let v = _stream_vocab(led);
+      for (x in keys(v)) { set(vb, x, true); }
+    }
+  }
+  if (len(keys(va)) == 0 or len(keys(vb)) == 0) {
+    return null;
+  }
+  let vj = _jaccard(_keys_list(va), _keys_list(vb));
+  if (vj > 0.6) {
+    return {"shared_ledger": shared_l[0],
+            "kernel_j": round(kern_j, 2),
+            "verdict_j": round(vj, 2)};
+  }
+  return null;
+}
+
+fn selftest() {
+  let pa = {"ledgers": ["x_rows.jsonl"],
+            "kernel_calls": ["measure_scaling"],
+            "inputs": ["d1.jsonl"],
+            "defs": ["helper", "main"]};
+  let pb = {"ledgers": ["x_rows.jsonl"],
+            "kernel_calls": ["measure_scaling"],
+            "inputs": ["d2.jsonl"],
+            "defs": ["main", "run"]};
+  let r1 = score_pair(pa, pb);
+  let ok1 = r1[0] == "OVERLAP-CANDIDATE";
+  let pc = {"ledgers": ["y_rows.jsonl"],
+            "kernel_calls": ["emit_row"],
+            "inputs": ["d1.jsonl"],
+            "defs": ["main"]};
+  let r2 = score_pair(pa, pc);
+  let ok2 = r2[0] == "COUPLED";
+  let pd = {"ledgers": ["z_rows.jsonl"],
+            "kernel_calls": [],
+            "inputs": [],
+            "defs": ["main"]};
+  let r3 = score_pair(pa, pd);
+  let ok3 = r3[0] == "DISTINCT";
+  if (ok1 and ok2 and ok3) { return "ok"; }
+  return "FAIL[" + r1[0] + "," + r2[0] + ","
+         + r3[0] + "]";
+}
+
+fn main(args) {
+  let t0 = core_now();
+  let CODE = "kin/organs/overlap_census_kin.kin";
+  let OUT = "overlap_census_kin_rows.jsonl";
+  let lanes = _approved_lanes();
+  let profiles = {};
+  let unmapped = [];
+  for (ln in lanes) {
+    let p = core_lane_profile(ln);
+    if (is_err(p) or is_null(p)) {
+      push(unmapped, ln);
+    } else {
+      # parse-fail profiles carry 'unmapped' but
+      # still occupy profiles{} [python parity]
+      set(profiles, ln, p);
+    }
+  }
+  let counts = {};
+  let pairs = [];
+  let suspects = [];
+  let names = sort(keys(profiles));
+  for (i in range(0, len(names) - 1)) {
+    for (j in range(i + 1, len(names))) {
+      let a = names[i];
+      let b = names[j];
+      let pa = get(profiles, a);
+      let pb = get(profiles, b);
+      if (has(pa, "unmapped") or
+          has(pb, "unmapped")) { continue; }
+      let sp = score_pair(pa, pb);
+      let v = sp[0];
+      let ev = sp[1];
+      _bumpv(counts, v);
+      if (v == "OVERLAP-CANDIDATE") {
+        let rs = redundant_suspect(pa, pb);
+        if (rs != null) {
+          v = "REDUNDANT-SUSPECT";
+          if (len(suspects) < 10) {
+            push(suspects, {"pair": [a, b],
+                            "evidence": rs});
+          }
+        }
+        if (len(pairs) < 30) {
+          push(pairs, {"pair": [a, b],
+                       "verdict": v,
+                       "evidence": ev});
+        }
+      } else if (v == "COUPLED" and
+                 get(ev, "shared_inputs", 0) >= 3) {
+        if (len(pairs) < 30) {
+          push(pairs, {"pair": [a, b],
+                       "verdict": v,
+                       "evidence": ev});
+        }
+      }
+    }
+  }
+  let um = unmapped;
+  if (len(um) > 20) { um = um[0:20]; }
+  let row = {"kind": "overlap-census",
+             "verdict": "CENSUS",
+             "t": core_now(),
+             "index": {"context": "overlap-census",
+                "scale": "lane-pairs",
+                "objective": "functional overlap "
+                  + "surveillance"},
+             "lanes": len(lanes),
+             "mapped": len(keys(profiles)),
+             "unmapped": um,
+             "n_unmapped": len(unmapped),
+             "pair_counts": counts,
+             "candidates": pairs,
+             "suspects": suspects,
+             "selftest": selftest(),
+             "elapsed_s":
+               round(core_now() - t0, 2),
+             "row_class": "census",
+             "exposure_grade": "immune"};
+  let er = core_dedupe_emit(
+      "overlap_census_kin", OUT, row,
+      "overlap census unchanged", CODE);
+  if (is_err(er)) { return er; }
+  return {"lanes": len(lanes),
+          "mapped": len(keys(profiles)),
+          "n_unmapped": len(unmapped),
+          "pair_counts": counts,
+          "suspects": len(suspects),
+          "selftest": selftest(),
+          "emit": er};
+}
+
+fn _approved_lanes() {
+  let raw = load("approved_lanes.txt");
+  if (is_err(raw)) { return []; }
+  let out = [];
+  for (ln in split(raw, "\n")) {
+    let s = strip(ln);
+    if (len(s) > 0 and not starts(s, "#")) {
+      push(out, s);
+    }
+  }
+  return out;
+}
+
+fn _bumpv(d, k) {
+  set(d, k, get(d, k, 0) + 1);
+}
