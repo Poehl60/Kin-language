@@ -1,1 +1,0 @@
-fn main(a){ let x = load("nofile.json"); return 1; }

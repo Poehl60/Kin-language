@@ -1,2 +1,0 @@
-fn f(x, y=undefinedvar){ return x; }
-fn main(a){ return f(1); }

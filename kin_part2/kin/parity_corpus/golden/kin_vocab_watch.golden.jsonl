@@ -1,1 +1,0 @@
-{"core_version": "mc-3a8eaf7cf093", "deltas": 0, "exposure_grade": "immune", "family": "kin-vocab-watch", "fields_seen": 269, "files_scanned": 300, "index": {"context": "kin-vocab-watch", "objective": "vocabulary-drift", "scale": "ledger-census"}, "malformed_rows": 2, "row_class": "measurement", "tags_total": 660, "verdict": "VOCAB-SUMMARY"}

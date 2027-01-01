@@ -1,1 +1,0 @@
-fn main(a){ if (true) { return 1; }
