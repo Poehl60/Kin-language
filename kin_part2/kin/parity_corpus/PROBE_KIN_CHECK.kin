@@ -1,0 +1,13 @@
+fn main(args) {
+  let out = [];
+  let files = core_glob("kin/parity_corpus/kin_check/*.kin");
+  for (f in files) {
+    let r = core_kin_check(f);
+    if (is_err(r)) { push(out, {"f": f, "err": reason(r)}); }
+    else { push(out, {"f": f, "n": get(r,"fns"),
+                      "p": get(r,"problems"),
+                      "w": get(r,"warnings"),
+                      "ok": get(r,"ok")}); }
+  }
+  return out;
+}

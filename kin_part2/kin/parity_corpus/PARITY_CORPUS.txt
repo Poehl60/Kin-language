@@ -1,0 +1,73 @@
+PARITY CORPUS MANIFEST [K4-D freeze 2026-12-31]
+=================================================
+Frozen verification assets for the python<->native
+kin parity contract. These outlive the python oracle:
+when kin_lang.py dies, this corpus + KIN_SPEC are
+the executable contract. Regenerate verdicts by
+running each asset under BOTH impls and diffing.
+
+VERIFICATION ASSETS
+-------------------
+1. kin/kin_sem_battery.py      [K2, landed 2026-12-31]
+   57 adversarial kin programs: refusal propagation,
+   sticky-refusal, _INSPECT surface, value/lazy corners.
+   run:  venv/bin/python kin/kin_sem_battery.py
+   last: 57/57 IDENTICAL  [ledger kin_sem_rows.jsonl]
+
+2. kin/organ_census.py         [K1]
+   every kin organ under python-kin AND kin_native in
+   isolated cwds; stdout + emitted files diffed.
+   run:  venv/bin/python kin/organ_census.py
+   last: 27 IDENTICAL / 10 BOTHERR / 1 BOTHERR-DIFF
+         [organ_demo ask() -- by design]
+
+3. kin/parity_corpus/          [this dir, K4-D]
+   float_repr_edge.kin     15 targeted float literals
+   float_repr_stress.kin   316 random+edge floats
+     probe: str()/repr()/to_json per value
+     run both impls, diff stdout -> byte-identical
+   dict_key_eq.kin         python key-equality probe
+     [DictV hash-index regression 2026-01-01]:
+     1==1.0==True / 0==0.0==False single-slot
+     semantics across literal/get/has/set/del/keys.
+     native Bool keys MUST hash into the numeric
+     family or cross-family lookups silently miss.
+   PROBE_KIN_CHECK.kin     lints kin_check/*.kin
+   kin_check/              19 adversarial fixtures
+     [undefined/dynamic/unknown-method/discarded/
+      ask/use-collision/subscript/for-while/ternary/
+      lex-parse-errors/local-dup-fn]
+     verdict-identical; residual = error TEXT only
+     [KILL-N20 filed class]
+
+4. staging/mutbattery/         [M-series mutants]
+   51 .kin mutants + contracts; kin_check verdicts
+   identical both impls [verified 2026-12-31].
+
+5. helper_census.py + KIN_HELPER_LOG shim
+   spawn census per organ per edge [K3].
+   last: HELPER_EDGES=1 [tautology_scan only --
+   8 math edges PRUNED 2026-12-31 R1 ruling;
+   kin_check was only hot edge, now native]
+
+6. kin/kin_parity.py, kin_props.py, kin_fuzz.py,
+   kin_cov.py, edge_probe.py, mutation_battery.py
+   [pre-existing batteries -- mathcore-reference,
+    property, differential-fuzz, coverage,
+    competence-edge, gate-mutation layers]
+
+KNOWN DIVERGENCE CLASSES [filed, verdict-parity bar]
+---------------------------------------------------
+- lex/parse/io error TEXT [KILL-N20]: native
+  "lex: unexpected char"/"parse: ... at tok N"/
+  "read: ... (os error N)" vs python
+  "lex-error at N: '..'"/"parse: ... at N"/
+  "core_X: [Errno 2] ...". is_err identical; no
+  organ branches on reason() text.
+- BOTHERR organs: honest identical refusals on
+  live-data edges [antipattern_audit_kin "compare
+  error" at _scan_cross -- organ-level bug
+  candidate, not kin divergence].
+- NUMREPR: CLOSED 2026-12-31 [K4-B] -- py_float_str
+  pins str()/repr() float formatting; to_json was
+  already exact via to_py float-integral->int rule.

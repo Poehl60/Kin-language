@@ -1,0 +1,2 @@
+fn f(a, b){ return a ? b : 0; }
+fn main(a){ return f(true, unknowncall()); }

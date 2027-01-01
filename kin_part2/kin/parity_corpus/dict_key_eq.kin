@@ -1,0 +1,61 @@
+# dict_key_eq.kin -- python dict-key equality probe
+# [DictV hash-index regression 2026-01-01].
+#
+# python key equality: 1 == 1.0 == True, 0 == 0.0 ==
+# False, and these collide in ONE dict slot [later
+# literal key wins value, first position kept].
+# the native DictV hash index MUST preserve this:
+# key_eq-equal keys share one hash slot or lookups
+# silently miss [Bool was tagged separately from the
+# numeric family -> get(d,true) missed {1:..}].
+#
+# run both impls, diff stdout -> byte-identical.
+
+fn main(args) {
+  let out = [];
+
+  # literal: 1 / true / 1.0 are ONE key; later wins
+  let d = {1: "int", true: "bool", 1.0: "float", "1": "str"};
+  push(out, len(d));                    # 2 ["1"-str separate]
+  push(out, get(d, 1, "MISS"));         # "float" [last wins]
+  push(out, get(d, true, "MISS"));      # "float"
+  push(out, get(d, 1.0, "MISS"));       # "float"
+  push(out, get(d, "1", "MISS"));       # "str"
+  push(out, has(d, false));             # false [no 0 key]
+
+  # 0 family
+  let e = {0: "zero", false: "boolfalse"};
+  push(out, len(e));                    # 1
+  push(out, get(e, 0.0, "MISS"));       # "boolfalse"
+  push(out, get(e, false, "MISS"));     # "boolfalse"
+
+  # set() across family: d2 has Int key, set via Bool
+  let d2 = {};
+  d2[7] = "seven";
+  d2[true] = "oops-not";   # true==1, NOT 7 -> new key? no: true!=7
+  push(out, len(d2));                  # 2
+  let d3 = {};
+  d3[1] = "one";
+  d3[true] = "T";          # updates the 1 slot
+  push(out, len(d3));                  # 1
+  push(out, get(d3, 1.0, "MISS"));     # "T"
+  push(out, get(d3, true, "MISS"));    # "T"
+
+  # del across family removes the shared slot
+  let d4 = {5: "five", "k": "v"};
+  del(d4, 5.0);
+  push(out, len(d4));                  # 1
+  push(out, has(d4, 5));               # false
+
+  # str/null keys unaffected
+  let d5 = {null: "nul", "a": 1};
+  push(out, get(d5, null, "MISS"));    # "nul"
+  push(out, has(d5, "a"));             # true
+
+  # iteration order = first-insert position
+  let d6 = {2: "b", 1: "a", "z": "c"};
+  let ks = keys(d6);
+  push(out, str(ks[0]) + "," + str(ks[1]) + "," + str(ks[2]));
+
+  return out;
+}

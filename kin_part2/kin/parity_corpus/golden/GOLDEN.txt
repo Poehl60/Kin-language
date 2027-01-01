@@ -1,0 +1,36 @@
+ORGAN GOLDEN OUTPUTS [S3-B ruling 2026-12-31,
+KILL-N27; regenerated 2027-01-01 by
+kin/golden_check.py --write-golden].
+
+These files are POINT-IN-TIME captures of
+oracle-leg appended ledger rows inside
+/home/deck/kin_frozen, JSON-normalized.
+They are NOT a rerun target: production
+ledgers grow, so stored goldens can never
+reproduce on a refreshed snapshot. The
+standing post-oracle check is the LIVE
+leg pair inside golden_check.py itself
+[oracle vs native, same frozen state,
+full restore between legs].
+
+VOL normalization [golden_check._scrub]:
+drop keys t/stored_at/elapsed/elapsed_s/
+age_h/wall_s/heartbeat_t/age_s/
+bytes_per_day/fresh_h + any *_ms;
+strings: stale[Nx -> stale[VOLx,
+round(fresh_h) "Nh fresh|stale" ->
+"VOLh ". self-referential exclusion:
+organs scanning *_rows.jsonl measure
+their OWN output ledger mid-run whose
+bytes contain live parse_ms/t values
+-- nondeterministic even same-impl --
+so dict entries keyed by the organ stem
+and rows with obj==stem are dropped
+[scan_cost_kin ledgers.scan_cost_kin,
+its per-ledger flag row].
+
+regen: venv/bin/python kin/golden_check.py
+--write-golden   [oracle leg via kin/
+_oracle_ref.py -> archive/kin_lang_
+oracle_v2.py; requires /home/deck/
+kin_frozen snapshot].

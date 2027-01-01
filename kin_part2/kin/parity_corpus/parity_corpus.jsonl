@@ -1,0 +1,50 @@
+{"pair": "detection_informative", "args": [0.3, 0.2], "expect": true, "why": "rho 0.3 >= envelope 0.2 -> True"}
+{"pair": "detection_informative", "args": [0.1, 0.2], "expect": false, "why": "rho 0.1 < envelope 0.2 -> False [uninformative regime]"}
+{"pair": "detection_informative", "args": [null, 0.2], "expect": true, "why": "undeclared rho -> True [caller responsibility]"}
+{"pair": "causal_ma", "args": [[1.0, 2.0, 3.0, 4.0], 2], "expect": [1.0, 1.5, 2.5, 3.5], "why": "window-2 causal means by hand"}
+{"pair": "causal_ma", "args": [[1.0, 0.0, 0.0], 3], "expect": [1.0, 0.5, 0.3333333333333333], "why": "impulse decays 1, 1/2, 1/3 [golden ma-impulse class]"}
+{"pair": "causal_ma", "args": [[5.0], 3], "expect": [5.0], "why": "singleton warmup divides by 1"}
+{"pair": "sharpe", "args": [[0.1, 0.2, 0.3], 1.0], "expect": 2.4494897427831783, "why": "mean .2 / sqrt(2/300) * sqrt(1) -- hand arithmetic"}
+{"pair": "sharpe", "args": [[0.1, -0.1, 0.1, -0.1], 4.0], "expect": 0.0, "why": "mean exactly 0 -> sharpe 0 regardless of std"}
+{"pair": "causal_std", "args": [[1.0, 2.0, 3.0, 4.0], 4, 1], "expect": [1e-06, 0.5, 0.816496580927726, 1.118033988749895], "why": "i0 clamp sqrt(1e-12); window stds hand-derived"}
+{"pair": "zeta_unfold", "args": [[100.0]], "expect": [29.00234358732535], "why": "exact zero count below T=100 is 29 [frozen golden anchor]"}
+{"pair": "zeta_unfold", "args": [[14.134725141693693]], "expect": [0.4492778727380271], "why": "first zero ordinate; independent math.log derivation"}
+{"pair": "zeta_unfold", "args": [[21.022039638771552]], "expect": [1.5698956896186242], "why": "second zero ordinate; same derivation"}
+{"pair": "verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 2.0, null, null], "expect": "signal-candidate", "pick": 1, "why": "beats max theft, floor 10>=8"}
+{"pair": "verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.55, null, null], "expect": "null", "pick": 1, "why": "below null_edge .6625 -> correct null"}
+{"pair": "verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.7, null, null], "expect": "unproven", "pick": 1, "why": "above edge .6625, below p95 .955, n=10"}
+{"pair": "verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.97, null, null], "expect": "signal-candidate", "pick": 1, "why": "beats p95 .955, not mx 1.0 -> p95 conviction"}
+{"pair": "verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 2.0, 1.5, null], "expect": "tripwire", "pick": 1, "why": "beyond ceiling 1.5 -> lookahead/bug scream"}
+{"pair": "verdict", "args": [[], 1.0, null, null], "expect": "degenerate", "pick": 1, "why": "no finite thefts"}
+{"pair": "verdict", "args": [[0.2, 0.4, 0.6, 0.8, 1.0], 2.0, null, null], "expect": "unproven", "pick": 1, "why": "beats mx but floor 5<8 starved -> coin-flip class"}
+{"pair": "verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.55, null, 0.1], "expect": "uninformative", "pick": 1, "why": "null + rho .1 < envelope .2 -> zero mutual information"}
+{"pair": "signed_verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 2.0, "upper"], "expect": "signal-candidate", "pick": 1, "why": "upper = verdict direct"}
+{"pair": "signed_verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.55, "lower"], "expect": "null", "pick": 1, "why": "lower negation lands stat at center -> null"}
+{"pair": "signed_verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.7, "two-sided"], "expect": "unproven", "pick": 1, "why": "upper unproven + lower null -> carry more severe [kernel repair]"}
+{"pair": "signed_verdict", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 2.0, "two-sided"], "expect": "signal-candidate", "pick": 1, "why": "either-tail signal -> two-sided conviction"}
+{"pair": "require_nulls", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 0.55, 8], "expect": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], "why": "valid floor returns input unchanged"}
+{"pair": "require_nulls", "args": [[0.3, 0.5], 0.0, 2], "expect": [0.3, 0.5], "why": "minimum-size valid floor"}
+{"pair": "signed_verdict_admitted", "args": [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], 2.0, "upper"], "expect": "signal-candidate", "pick": 1, "why": "admission passes + upper conviction"}
+{"pair": "signed_verdict", "args": [[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], 0.5, "sideways"], "expect_err": "direction must be declared", "why": "undeclared direction must refuse [contract: upper|lower|two-sided only] -- refusal membrane pin"}
+{"pair": "require_nulls", "args": [[0.1, 0.2], 0.5, 8], "expect_err": "nulls: refused -- 2 nulls < 8", "why": "thin floor must refuse with visible count [KILL-119 budget contract]"}
+{"pair": "require_nulls", "args": [[0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3], 0.5, 8], "expect_err": "zero-spread null distribution", "why": "constant nulls carry no spread information -- zipf lesson class must refuse"}
+{"pair": "causal_ma", "args": [[1.0, 2.0], 0], "expect_err": "causal_ma: k must be >= 1", "why": "nonpositive window is malformed -- refuse at the door not silently divide"}
+{"pair": "causal_ma", "args": [[1.0, 2.0], -3], "expect_err": "causal_ma: k must be >= 1", "why": "negative window same refusal path as zero"}
+{"pair": "sharpe", "args": [[], 1.0], "expect": null, "why": "empty returns -> null cannot-measure [NOT zero, NOT error] -- first-class honest output"}
+{"pair": "sharpe", "args": [[0.5, 0.5, 0.5], 1.0], "expect": null, "why": "zero-spread returns -> null [division by sd<1e-12 refused quietly as cannot-measure]"}
+{"pair": "signed_verdict", "args": [[0.1, 0.2], 0.05, "bogus"], "expect_err": "direction must be declared", "why": "undeclared direction refuses reason-shaped [refusal-path pin 2026-12-31]"}
+{"pair": "signed_verdict_admitted", "args": [[0.1], 0.05, "upper"], "expect_err": "nulls: refused", "why": "1 null < 8 floor refuses [thin-floor class]"}
+{"pair": "signed_verdict_admitted", "args": [[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], 0.05, "upper"], "expect_err": "zero-spread null distribution", "why": "identity-null class refuses degenerate nulls"}
+{"pair": "require_nulls", "args": [[0.1, 0.2], 0.05, 20], "expect_err": "nulls: refused", "why": "2 nulls < 20 refuses"}
+{"pair": "require_nulls", "args": [[0.1, 0.2, 0.3], 0.05, "x"], "expect_err": "compare error", "why": "non-numeric k refuses"}
+{"pair": "detection_informative", "args": ["x", 0.2], "expect_err": "compare error", "why": "non-numeric rho refuses"}
+{"pair": "detection_informative", "args": [0.3, "x"], "expect_err": "compare error", "why": "non-numeric envelope refuses"}
+{"pair": "sharpe", "args": [[1e308, -1e308, 1e308, -1e308, 1e308], 252.0], "expect_err": "non-finite result", "why": "overflow -> non-finite refuses [KILL-107-safe encoding: 1e308 literals not NaN]"}
+{"pair": "sharpe", "args": [[0.1, 0.2], -5], "expect_err": "sqrt: domain", "why": "negative periods hits sqrt domain"}
+{"pair": "causal_ma", "args": [[0.1, 0.2, 0.3], 0], "expect_err": "causal_ma: k must be >= 1", "why": "k=0 refuses arity-domain"}
+{"pair": "causal_ma", "args": [[0.1, 0.2, 0.3], "x"], "expect_err": "compare error", "why": "non-numeric k refuses"}
+{"pair": "causal_std", "args": [[0.1, 0.2, 0.3, 0.4, 0.5], 0, 1], "expect_err": "div-zero", "why": "zero window refuses div-zero"}
+{"pair": "zeta_unfold", "args": [[-1.0, 2.0]], "expect_err": "ln: domain", "why": "nonpositive ordinate hits ln domain [boundary spec'd]"}
+{"pair": "zeta_unfold", "args": [[1e308, 1e308]], "expect_err": "non-finite result", "why": "overflow ordinates -> non-finite refuses"}
+{"pair": "verdict", "args": [[0.1, 0.1, 0.1, 0.1, 0.1], 0.0, "x", null], "expect_err": "compare error", "why": "non-numeric scale refuses"}
+{"pair": "verdict", "args": [[1e308, -1e308, 1e308, -1e308, 1e308, -1e308], 0.0, null, null], "expect_err": "non-finite result", "why": "overflow thefts -> non-finite refuses"}
