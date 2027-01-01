@@ -1,0 +1,211 @@
+# tool_census_kin.kin -- kin port of tool_census.py
+# [Wave A shadow conversion 2026-12-27].
+#
+# per-cycle census of auto-authored units/tools. WALLED
+# judge -- auto cannot tune the census that judges it.
+# metrics per staged unit: artifact bytes in auto_work/
+# <task>/, worker terminal verdict + steps + elapsed,
+# analyst/judge grade rows [last wins], spec_sha
+# duplicates, age.
+#
+# verdicts [deterministic]: PENDING in-flight or
+# young; KEEP artifact+done+non-negative grade;
+# FIX artifact but weak; RETIRE no artifact +
+# exhausted/stale/crash-loop.
+#
+# engine-room edges: core_tail_jsonl [bounded reads],
+# core_walk [recursive artifact census], core_now,
+# core_emit_row. judgment all kin.
+#
+# shadow phase: emits tool_census_kin_rows.jsonl
+# parallel to python's tool_census_rows.jsonl.
+
+fn _rows(path) {
+  # bounded tail read; missing/unreadable -> []
+  # [python _jsonl OSError -> [] parity]
+  let res = core_tail_jsonl(path, 100000);
+  if (is_err(res)) { return []; }
+  return get(res, "rows", []);
+}
+
+fn _terminal(task) {
+  # latest terminal worker row for task ->
+  # [verdict, steps, elapsed] or null [in-flight]
+  let rows = _rows("auto_worker_rows.jsonl");
+  let best = null;
+  for (r in rows) {
+    if (get(r, "task") == task) {
+      let v = get(r, "verdict", "");
+      if (v == "auto-worker-done" or
+          v == "auto-worker-exhausted" or
+          v == "auto-worker-failed") {
+        best = [v, get(r, "steps", null),
+                get(r, "elapsed", null)];
+      }
+    }
+  }
+  return best;
+}
+
+fn _grades() {
+  # unit -> latest auto-unit-grade row [last wins]
+  let g = {};
+  let rows = _rows("auto_units.jsonl");
+  for (r in rows) {
+    let v = get(r, "verdict", "");
+    if (starts(v, "auto-unit-grade")) {
+      let u = get(r, "unit", null);
+      if (u != null) { set(g, u, r); }
+    }
+  }
+  return g;
+}
+
+fn _art_stats() {
+  # {task: [n_files, total_bytes]} over auto_work walk
+  let files = core_walk("auto_work");
+  let agg = {};
+  for (f in files) {
+    let rel = f[0];
+    let sz = f[1];
+    let seg = split(rel, "/");
+    if (len(seg) > 0) {
+      let task = seg[0];
+      if (has(agg, task)) {
+        let cur = get(agg, task);
+        set(agg, task,
+            [cur[0] + 1, cur[1] + sz]);
+      } else {
+        set(agg, task, [1, sz]);
+      }
+    }
+  }
+  return agg;
+}
+
+fn _verdict(term, nf, nb, grade, dup, age_h) {
+  # deterministic ladder, python-order faithful.
+  # NOTE: python assigns v twice in the empty-artifact
+  # branch -- the SECOND assignment wins ['failed' check
+  # is dead code]; ported effective semantics.
+  if (term == null) {
+    if (age_h > 48.0) { return "RETIRE"; }
+    return "PENDING";
+  }
+  let tv = term[0];
+  if (nf == 0 or nb == 0) {
+    if (contains(tv, "exhausted") or age_h > 48.0) {
+      return "RETIRE";
+    }
+    return "FIX";
+  }
+  if (grade == "bad" or contains(tv, "exhausted") or dup) {
+    return "FIX";
+  }
+  if (grade == "good" or grade == "fine" or
+      ends(tv, "done")) {
+    return "KEEP";
+  }
+  return "FIX";
+}
+
+fn main(args) {
+  let now = core_now();
+  let OUT = "tool_census_kin_rows.jsonl";
+  let AUTO_TOOL_CAP = 12;
+  let STALE_H = 48.0;
+
+  let units_rows = _rows("auto_units.jsonl");
+  let grades = _grades();
+
+  # staged: last auto-unit-staged per unit wins
+  let staged = {};
+  for (r in units_rows) {
+    if (get(r, "verdict", "") == "auto-unit-staged") {
+      set(staged, get(r, "unit", null), r);
+    }
+  }
+
+  let arts = _art_stats();
+  let names = sort(keys(staged));
+  let spec_seen = {};
+  let tools = {};
+  let counts = {};
+
+  for (name in names) {
+    let r = get(staged, name);
+    let task = get(r, "task", null);
+    let term = _terminal(task);
+    let st = get(arts, task, [0, 0]);
+    let nf = st[0];
+    let nb = st[1];
+    let t0 = get(r, "t", now);
+    let age_h = round((now - t0) / 3600.0, 1);
+    let gr = get(grades, name, null);
+    let grade = null;
+    if (gr != null) { grade = get(gr, "grade", null); }
+    let sha = get(r, "spec_sha", null);
+    let dup = has(spec_seen, sha);
+    if (not dup) { set(spec_seen, sha, name); }
+
+    let worker_v = "in-flight";
+    let steps_v = null;
+    let elapsed_v = null;
+    if (term != null) {
+      worker_v = term[0];
+      steps_v = term[1];
+      elapsed_v = term[2];
+    }
+    let m = {"kind": get(r, "kind", null),
+             "task": task,
+             "age_h": age_h,
+             "files": nf,
+             "bytes": nb,
+             "grade": grade,
+             "worker": worker_v,
+             "steps": steps_v,
+             "elapsed": elapsed_v,
+             "spec_dup": dup};
+    let v = _verdict(term, nf, nb, grade, dup, age_h);
+    set(m, "verdict", v);
+    set(tools, name, m);
+    set(counts, v, get(counts, v, 0) + 1);
+  }
+
+  let occupying = get(counts, "KEEP", 0) +
+                  get(counts, "FIX", 0);
+  let budget_txt = load("auto_tool_budget.json");
+  let budget = null;
+  if (not is_err(budget_txt)) {
+    budget = json_parse(budget_txt);
+  }
+  let bactive = null;
+  if (budget != null and type(budget) == "dict") {
+    bactive = get(budget, "active", null);
+  }
+
+  let row = {"verdict": "tool-census",
+             "tools": tools,
+             "counts": counts,
+             "t": now,
+             "auto_tool_cap": AUTO_TOOL_CAP,
+             "occupying": occupying,
+             "headroom": AUTO_TOOL_CAP - occupying,
+             "budget_file": budget != null,
+             "budget_active": bactive,
+             "row_class": "measurement",
+             "exposure_grade": "immune",
+             "index": {"context": "tool-census",
+                       "scale": "auto-tool-inventory",
+                       "objective": "generation-budget"}};
+  let er = core_emit_row(OUT, row);
+  if (is_err(er)) { return er; }
+
+  return {"units": len(names),
+          "keep": get(counts, "KEEP", 0),
+          "fix": get(counts, "FIX", 0),
+          "retire": get(counts, "RETIRE", 0),
+          "pending": get(counts, "PENDING", 0),
+          "occupying": occupying,
+          "headroom": AUTO_TOOL_CAP - occupying};
+}

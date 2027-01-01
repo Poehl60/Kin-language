@@ -1,0 +1,2 @@
+fn helper(x){ return x; }
+fn main(a){ let f = helper; return f(1); }

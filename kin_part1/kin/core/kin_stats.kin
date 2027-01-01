@@ -1,0 +1,81 @@
+# kin_stats.kin -- deterministic statistical "models" in kin.
+# the anti-LLM niche: closed-form beats weights -- exact,
+# inspectable, Refusal-guarded, zero hallucination surface.
+# every fn pure; callers battery-verify like any organ.
+#
+#   ema          exponential moving average [causal]
+#   zscore_roll  rolling z-score [causal, windowed]
+#   demean       subtract mean
+#   pct_change   period-over-period returns
+#
+# kin_core.kin holds the JUDGMENT stats; this file holds the
+# SIGNAL stats. both are models -- these ones are arithmetic.
+
+fn ema(x, alpha) {
+  # exponential moving average; alpha in (0,1], causal.
+  # seed = first value [standard practice, not zero-pad].
+  if (len(x) == 0) { return []; }
+  if (alpha <= 0.0 or alpha > 1.0) {
+    return err("ema: alpha must be in (0,1]");
+  }
+  let out = [x[0]];
+  for (i in range(1, len(x))) {
+    let prev = out[i - 1];
+    push(out, alpha * x[i] + (1.0 - alpha) * prev);
+  }
+  return out;
+}
+
+fn zscore_roll(x, w) {
+  # rolling z-score ending at i: (x[i]-mean)/std over last w.
+  # null until window fills [honest warmup, no fake zeros].
+  # std floored at 1e-12 [causal_std doctrine -- dead windows
+  # read flat not spiked].
+  let n = len(x);
+  if (w <= 0) { return err("zscore_roll: w must be >= 1"); }
+  if (w > n) { w = n; }
+  let out = [];
+  for (i in range(n)) {
+    if (i < w - 1) {
+      push(out, null);
+      continue;
+    }
+    let lo = i + 1 - w;
+    let s = 0.0;
+    for (j in range(lo, i + 1)) { s = s + x[j]; }
+    let m = s / w;
+    let v = 0.0;
+    for (j in range(lo, i + 1)) {
+      let d = x[j] - m;
+      v = v + d * d;
+    }
+    let sd = sqrt(v / w);
+    if (sd < 1e-12) { sd = 1e-12; }
+    push(out, (x[i] - m) / sd);
+  }
+  return out;
+}
+
+fn demean(x) {
+  if (len(x) == 0) { return []; }
+  let s = 0.0;
+  for (v in x) { s = s + v; }
+  let m = s / len(x);
+  let out = [];
+  for (v in x) { push(out, v - m); }
+  return out;
+}
+
+fn pct_change(x) {
+  # period-over-period returns; null at index 0 and wherever
+  # the base is ~0 [division honesty]
+  let out = [null];
+  for (i in range(1, len(x))) {
+    if (abs(x[i - 1]) < 1e-12) {
+      push(out, null);
+    } else {
+      push(out, (x[i] - x[i - 1]) / x[i - 1]);
+    }
+  }
+  return out;
+}

@@ -1,0 +1,184 @@
+# scan_cost_kin.kin -- kin port of scan_cost.py
+# [Wave A shadow conversion 2026-12-27].
+#
+# meta-detector: what does each ledger COST its
+# bounded consumers? per-ledger bytes/rows/tail4k/
+# parse-ms + growth-vs-prev-census. flags via
+# pattern-16 dedupe. chronic-entropy instrument:
+# freshness sees dead lanes; this sees alive AND
+# expensive ones.
+#
+# engine-room edges: core_glob [ledger census],
+# core_ledger_cost [bytes/rows/tail_bytes/parse_ms
+# -- raw file facts kin cannot compute],
+# core_tail_jsonl [prev census], core_dedupe_*,
+# core_emit_row. thresholds stay kin-side.
+
+fn _prev_sizes(out_ledger) {
+  # lane -> {t, bytes} from latest scan-census row
+  # in OWN shadow ledger [rows arrive oldest->newest;
+  # last match wins]
+  let out = {};
+  let res = core_tail_jsonl(out_ledger, 200);
+  if (is_err(res)) { return out; }
+  let rows = get(res, "rows", []);
+  for (r in rows) {
+    if (get(r, "verdict", "") == "scan-census" and
+        has(r, "ledgers")) {
+      let led = get(r, "ledgers");
+      for (lane in led) {
+        let e = get(led, lane);
+        set(out, lane, {"t": get(r, "t", 0),
+                        "bytes": get(e, "bytes", 0)});
+      }
+    }
+  }
+  return out;
+}
+
+fn main(args) {
+  let now = core_now();
+  let OUT = "scan_cost_kin_rows.jsonl";
+  let CODE = "kin/organs/scan_cost_kin.kin";
+  let TAIL_LINES = 4000;
+  let SAMPLE_PARSE = 200;
+  let TAIL_WARN = 2000000;
+  let GROWTH_WARN = 20000000;
+
+  let prev = _prev_sizes(OUT);
+  let ledgers = {};
+
+  for (path in core_glob("*_rows.jsonl")) {
+    let idx = find(path, "_rows.jsonl");
+    let lane = slice(path, 0, idx);
+    let cost = core_ledger_cost(path, TAIL_LINES,
+                                SAMPLE_PARSE);
+    if (is_err(cost)) { continue; }
+    let size = get(cost, "bytes", 0);
+    let n_rows = get(cost, "rows", 0);
+    let tb = get(cost, "tail_bytes", 0);
+    let pm = get(cost, "parse_ms", null);
+    let pmv = null;
+    if (pm != null) { pmv = round(pm, 1); }
+
+    let bpd = null;
+    let pe = get(prev, lane, null);
+    if (pe != null) {
+      let pt = get(pe, "t", 0);
+      let pb = get(pe, "bytes", 0);
+      if (pt != 0 and now - pt > 3600) {
+        bpd = max(0.0,
+          (size - pb) / ((now - pt) / 86400.0));
+        bpd = round(bpd);
+      }
+    }
+    set(ledgers, lane, {
+      "bytes": size, "rows": n_rows,
+      "tail4k_bytes": tb,
+      "tail200_parse_ms": pmv,
+      "bytes_per_day": bpd});
+
+    if (tb > TAIL_WARN) {
+      let dk = {"flag": "scan-cost",
+                "kind": "tail-window",
+                "lane": lane};
+      if (not core_dedupe_already("scan_cost_kin",
+                                  CODE, dk)) {
+        core_dedupe_record("scan_cost_kin", CODE, dk);
+        let fr = {"t": now, "obj": lane,
+                  "verdict": "scan-cost",
+                  "flag": "tail-window",
+                  "bytes": size, "rows": n_rows,
+                  "tail4k_bytes": tb,
+                  "detail": "consumer tail-window costs ~"
+                    + str(round(tb / 1000000.0, 1))
+                    + "MB JSON parse per pass [every "
+                    + "bounded reader pays this, every "
+                    + "cycle]",
+                  "index": {"context": "scan-cost",
+                            "scale": "consumer-window",
+                            "objective":
+                              "attention-is-budget"},
+                  "row_class": "measurement",
+                  "exposure_grade": "immune"};
+        let fe = core_emit_row(OUT, fr);
+        if (is_err(fe)) { return fe; }
+      }
+    }
+    if (bpd != null and bpd > GROWTH_WARN) {
+      let dk = {"flag": "scan-cost",
+                "kind": "growth",
+                "lane": lane};
+      if (not core_dedupe_already("scan_cost_kin",
+                                  CODE, dk)) {
+        core_dedupe_record("scan_cost_kin", CODE, dk);
+        let fr = {"t": now, "obj": lane,
+                  "verdict": "scan-cost",
+                  "flag": "growth",
+                  "bytes": size, "rows": n_rows,
+                  "bytes_per_day": bpd,
+                  "detail": "ledger growing "
+                    + str(round(bpd / 1000000.0, 1))
+                    + "MB/day -- runaway emitter; parse "
+                    + "cost compounds until rotation "
+                    + "drowns",
+                  "index": {"context": "scan-cost",
+                            "scale": "growth-rate",
+                            "objective":
+                              "attention-is-budget"},
+                  "row_class": "measurement",
+                  "exposure_grade": "immune"};
+        let fe = core_emit_row(OUT, fr);
+        if (is_err(fe)) { return fe; }
+      }
+    }
+  }
+
+  # top-12 by tail4k_bytes desc -- kin sort is plain
+  # sorted() so build [tb, lane] pairs, take from
+  # the tail of the ascending sort
+  let pairs = [];
+  for (lane in ledgers) {
+    let e = get(ledgers, lane);
+    push(pairs, [get(e, "tail4k_bytes", 0), lane]);
+  }
+  let spairs = sort(pairs);
+  let top_tail = [];
+  let ntop = min(12, len(spairs));
+  for (j in range(0, ntop)) {
+    let pr = spairs[len(spairs) - 1 - j];
+    let lane = pr[1];
+    let e = get(ledgers, lane);
+    push(top_tail, {
+      "lane": lane,
+      "tail4k_mb": round(get(e, "tail4k_bytes", 0)
+                         / 1000000.0, 2),
+      "rows": get(e, "rows", 0)});
+  }
+
+  let total = 0;
+  for (lane in ledgers) {
+    total = total + get(get(ledgers, lane),
+                        "bytes", 0);
+  }
+  let crow = {"t": now, "obj": "census",
+              "verdict": "scan-census",
+              "n_ledgers": len(ledgers),
+              "total_mb": round(total / 1000000.0, 1),
+              "top_tail": top_tail,
+              "ledgers": ledgers,
+              "index": {"context": "scan-cost",
+                        "scale": "estate",
+                        "objective":
+                          "attention-is-budget"}};
+  let er = core_dedupe_emit("scan_cost_kin", OUT,
+                            crow, null, CODE);
+  if (is_err(er)) { return er; }
+
+  print("[scan_cost_kin] " + str(len(ledgers)) +
+        " ledgers, " +
+        str(round(total / 1000000.0)) + "MB total");
+  return {"n_ledgers": len(ledgers),
+          "total_mb": round(total / 1000000.0, 1),
+          "dedupe": er};
+}

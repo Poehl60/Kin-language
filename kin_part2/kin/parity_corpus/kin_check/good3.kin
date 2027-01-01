@@ -1,0 +1,2 @@
+use "lib.kin";
+fn main(a){ return libfn(2); }

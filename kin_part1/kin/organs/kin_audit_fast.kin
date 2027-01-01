@@ -1,0 +1,542 @@
+# kin_audit_fast.kin -- kin-slow audit organ for kinfast
+# staging bundles [KIN_FAST_SPEC v0.1 artifact handoff].
+#
+# function: every staged producer candidate gets the
+# MAXIMUM mechanical audit; analyst does the last 10%
+# [ratification]. per bundle checks:
+#   [1] proposal.json + evidence.json parse
+#   [2] candidate vs contract.output_schema [req keys+types]
+#   [3] input vs contract.input_schema keys
+#   [4] organ file exists + core_kin_check re-lint clean
+#   [5] contract drift: sibling .contract.json NOW vs the
+#       contract echo embedded at staging time [deep-equal]
+#   [6] evidence wall time present
+# NEVER promotes, NEVER gates production: verdict rows only,
+# analyst ratifies. dedupe: audited bundle dirs persist in
+# kin_audit_fast_state.json [bundles immutable once staged].
+
+fn _type_ok(v, t) {
+  if (t == "str") { return is_str(v); }
+  if (t == "int") { return is_num(v) and v == floor(v); }
+  if (t == "float") { return is_num(v); }
+  if (t == "num") { return is_num(v); }
+  if (t == "bool") { return is_bool(v); }
+  if (t == "list") { return is_list(v); }
+  if (t == "dict") { return is_dict(v); }
+  if (t == "null") { return is_null(v); }
+  return true;
+}
+
+# schema conformance -> list of problem strings [lite:
+# required keys + types, extra keys allowed]
+fn _schema_problems(obj, schema, where) {
+  let out = [];
+  if (not is_dict(obj)) {
+    push(out, where + ": not a dict");
+    return out;
+  }
+  for (k in keys(schema)) {
+    if (not has(obj, k)) {
+      push(out, where + ": missing required key " + k);
+    } else {
+      if (not _type_ok(get(obj, k), get(schema, k))) {
+        push(out, where + ": key " + k + " wrong type");
+      }
+    }
+  }
+  return out;
+}
+
+# contract v2 full-depth schema [analyst ruling
+# 2026-12-31]: closed keyword set, uniform rigor --
+# unknown keyword = problem [unenforceable constraint
+# is false confidence]. mirrors kin_fast_check._v2_
+# validate; the auditor and the gate must agree.
+fn _v2_type_ok(v, t) {
+  if (is_list(t)) {
+    for (x in t) { if (_v2_type_ok(v, x)) { return true; } }
+    return false;
+  }
+  if (t == "object") { return is_dict(v); }
+  if (t == "array") { return is_list(v); }
+  if (t == "string") { return is_str(v); }
+  if (t == "integer") {
+    return is_num(v) and not is_bool(v) and v == floor(v);
+  }
+  if (t == "number") { return is_num(v) and not is_bool(v); }
+  if (t == "boolean") { return is_bool(v); }
+  if (t == "null") { return is_null(v); }
+  return false;
+}
+
+fn _v2_kw_shape_ok(kw, v) {
+  # keyword VALUE shapes [stupid-test sweep 2026-12-31]:
+  # mirrors kin_fast_check._v2_kw_shape_ok; auditor and
+  # gate must agree. malformed value = same false-
+  # confidence shape as incompatible keyword.
+  if (kw == "type") {
+    let tl = is_list(v) ? v : [v];
+    if (len(tl) == 0) { return false; }
+    for (x in tl) {
+      if (not (is_str(x) and (x == "object" or x == "array"
+          or x == "string" or x == "integer"
+          or x == "number" or x == "boolean" or x == "null"))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (kw == "required") {
+    if (not is_list(v)) { return false; }
+    for (x in v) { if (not is_str(x)) { return false; } }
+    return true;
+  }
+  if (kw == "properties") { return is_dict(v); }
+  if (kw == "items") { return is_dict(v); }
+  if (kw == "additionalProperties") { return is_bool(v); }
+  if (kw == "enum") {
+    if (not is_list(v)) { return false; }
+    for (x in v) {
+      if (is_num(x) and x != x) { return false; }
+    }
+    return true;
+  }
+  if (kw == "minimum" or kw == "maximum") {
+    return is_num(v) and not is_bool(v) and v == v;
+  }
+  if (kw == "minLength" or kw == "maxLength") {
+    return is_num(v) and not is_bool(v) and v == floor(v)
+           and v >= 0;
+  }
+  if (kw == "description") { return is_str(v); }
+  return true;
+}
+
+fn _v2_validate(obj, schema, where, depth) {
+  let out = [];
+  if (depth > 40) {
+    push(out, where + ": schema nesting too deep");
+    return out;
+  }
+  if (not is_dict(schema)) {
+    push(out, where + ": schema not an object");
+    return out;
+  }
+  for (kw in keys(schema)) {
+    if (not (kw == "type" or kw == "required"
+             or kw == "properties"
+             or kw == "additionalProperties"
+             or kw == "items" or kw == "enum"
+             or kw == "minimum" or kw == "maximum"
+             or kw == "minLength" or kw == "maxLength"
+             or kw == "description")) {
+      push(out, where + ": unsupported schema keyword "
+           + kw + " [v2 language is closed]");
+    }
+  }
+  if (has(schema, "type")) {
+    let t = get(schema, "type");
+    let tl = is_list(t) ? t : [t];
+    let ok = false;
+    for (tt in tl) { if (_v2_type_ok(obj, tt)) { ok = true; } }
+    if (not ok) {
+      push(out, where + ": type mismatch");
+      return out;
+    }
+  }
+  if (has(schema, "enum") and is_list(get(schema, "enum"))) {
+    let found = false;
+    for (e in get(schema, "enum")) {
+      if (_jeq(obj, e)) { found = true; }
+    }
+    if (not found) {
+      push(out, where + ": value not in enum");
+    }
+  }
+  if (is_num(obj) and not is_bool(obj)) {
+    if (has(schema, "minimum")
+        and is_num(get(schema, "minimum"))
+        and not is_bool(get(schema, "minimum"))
+        and obj < get(schema, "minimum")) {
+      push(out, where + ": below minimum");
+    }
+    if (has(schema, "maximum")
+        and is_num(get(schema, "maximum"))
+        and not is_bool(get(schema, "maximum"))
+        and obj > get(schema, "maximum")) {
+      push(out, where + ": above maximum");
+    }
+  }
+  if (is_str(obj)) {
+    if (has(schema, "minLength")
+        and is_num(get(schema, "minLength"))
+        and not is_bool(get(schema, "minLength"))
+        and len(obj) < get(schema, "minLength")) {
+      push(out, where + ": below minLength");
+    }
+    if (has(schema, "maxLength")
+        and is_num(get(schema, "maxLength"))
+        and not is_bool(get(schema, "maxLength"))
+        and len(obj) > get(schema, "maxLength")) {
+      push(out, where + ": above maxLength");
+    }
+  }
+  if (is_dict(obj)) {
+    let props = is_dict(get(schema, "properties", {}))
+                ? get(schema, "properties", {}) : {};
+    if (has(schema, "required") and is_list(get(schema, "required"))) {
+      for (k in get(schema, "required")) {
+        if (not has(obj, k)) {
+          push(out, where + ": missing required key " + k);
+        }
+      }
+    }
+    let ap = get(schema, "additionalProperties", true);
+    for (k in keys(obj)) {
+      if (has(props, k)) {
+        let sub = _v2_validate(get(obj, k), get(props, k),
+                               where + "." + k, depth + 1);
+        for (p in sub) { push(out, p); }
+      } else {
+        if (ap == false) {
+          push(out, where + ": additional key " + k
+               + " not allowed");
+        }
+      }
+    }
+  }
+  if (is_list(obj) and has(schema, "items")
+      and is_dict(get(schema, "items"))) {
+    let its = get(schema, "items");
+    for (i in range(len(obj))) {
+      let sub = _v2_validate(obj[i], its, where + "[" + str(i) + "]",
+                             depth + 1);
+      for (p in sub) { push(out, p); }
+    }
+  }
+  return out;
+}
+
+# schema coherence [stupid-test find 2026-12-31]:
+# keyword on incompatible type = silent no-op
+# constraint = false confidence. mirrors
+# kin_fast_check._v2_schema_coherent; auditor and
+# gate must agree.
+fn _v2_kw_for(kw) {
+  if (kw == "minimum" or kw == "maximum") {
+    return ["number", "integer"];
+  }
+  if (kw == "minLength" or kw == "maxLength") {
+    return ["string"];
+  }
+  if (kw == "items") { return ["array"]; }
+  if (kw == "properties" or kw == "required"
+      or kw == "additionalProperties") {
+    return ["object"];
+  }
+  return null;
+}
+
+fn _v2_type_permits(t, allowed) {
+  # t: str or list; true if ANY member in allowed
+  let tl = is_list(t) ? t : [t];
+  for (x in tl) {
+    for (a in allowed) { if (x == a) { return true; } }
+  }
+  return false;
+}
+
+fn _v2_coherent(schema, where, depth) {
+  let out = [];
+  if (depth > 40) {
+    push(out, where + ": schema nesting too deep");
+    return out;
+  }
+  if (not is_dict(schema)) {
+    push(out, where + ": schema node not an object");
+    return out;
+  }
+  for (kw in keys(schema)) {
+    if (not _v2_kw_shape_ok(kw, get(schema, kw))) {
+      push(out, where + ": keyword " + kw
+           + " has malformed value");
+    }
+  }
+  if (has(schema, "type")) {
+    let t = get(schema, "type");
+    for (kw in keys(schema)) {
+      let allowed = _v2_kw_for(kw);
+      if (allowed != null
+          and not _v2_type_permits(t, allowed)) {
+        push(out, where + ": keyword " + kw
+             + " incompatible with declared type");
+      }
+    }
+  }
+  if (has(schema, "properties")
+      and is_dict(get(schema, "properties"))) {
+    for (k in keys(get(schema, "properties"))) {
+      let sub = _v2_coherent(get(get(schema, "properties"), k),
+                             where + ".properties." + k, depth + 1);
+      for (p in sub) { push(out, p); }
+    }
+  }
+  if (has(schema, "items")
+      and is_dict(get(schema, "items"))) {
+    let sub = _v2_coherent(get(schema, "items"),
+                           where + ".items", depth + 1);
+    for (p in sub) { push(out, p); }
+  }
+  return out;
+}
+
+fn _contract_coherence(contract) {
+  let out = [];
+  for (k in ["input_schema", "output_schema"]) {
+    if (has(contract, k) and _is_v2_schema(get(contract, k))) {
+      let sub = _v2_coherent(get(contract, k), k, 0);
+      for (p in sub) { push(out, p); }
+    }
+  }
+  return out;
+}
+
+fn _is_v2_schema(schema) {
+  return is_dict(schema) and (has(schema, "type")
+    or has(schema, "properties") or has(schema, "required"));
+}
+
+fn _schema_check(obj, schema, where) {
+  if (_is_v2_schema(schema)) {
+    return _v2_validate(obj, schema, where, 0);
+  }
+  return _schema_problems(obj, schema, where);
+}
+
+# recursive deep-equal for parsed json [contract drift
+# compare must not depend on key order or float repr]
+fn _jeq(a, b) {
+  if (is_num(a) and is_num(b)) { return abs(a - b) < 1e-12; }
+  if (is_str(a) or is_bool(a) or is_null(a)) { return a == b; }
+  if (is_list(a) and is_list(b)) {
+    if (len(a) != len(b)) { return false; }
+    for (i in range(len(a))) {
+      if (not _jeq(a[i], b[i])) { return false; }
+    }
+    return true;
+  }
+  if (is_dict(a) and is_dict(b)) {
+    let ka = keys(a);
+    let kb = keys(b);
+    if (len(ka) != len(kb)) { return false; }
+    for (k in ka) {
+      if (not has(b, k)) { return false; }
+      if (not _jeq(get(a, k), get(b, k))) { return false; }
+    }
+    return true;
+  }
+  return false;
+}
+
+# absolute organ path -> in-cwd relative [IO-traversal
+# guard refuses absolute paths; proposal.organ is absolute
+# by runner construction]
+fn _rel_organ(p) {
+  let idx = find(p, "kin/fast/");
+  if (idx < 0) { return p; }
+  return slice(p, idx);
+}
+
+fn _audit_one(dir) {
+  let problems = [];
+  let verdict = "AUDIT-OK";
+  let organ_rel = "";
+  let stem = "";
+
+  # [1] parse
+  let pt = core_read_text(dir + "/proposal.json");
+  if (is_err(pt)) {
+    return {"verdict": "MALFORMED-BUNDLE",
+            "problems": ["proposal.json unreadable"],
+            "organ": "", "bundle": dir};
+  }
+  let prop = json_parse(pt);
+  if (is_err(prop)) {
+    return {"verdict": "MALFORMED-BUNDLE",
+            "problems": ["proposal.json unparseable"],
+            "organ": "", "bundle": dir};
+  }
+  let et = core_read_text(dir + "/evidence.json");
+  let ev = null;
+  if (not is_err(et)) {
+    let ep = json_parse(et);
+    if (not is_err(ep)) { ev = ep; }
+  }
+  if (ev == null) {
+    push(problems, "evidence.json missing/unparseable");
+  }
+
+  let cand = get(prop, "candidate", null);
+  let contract = get(prop, "contract", {});
+  let inp = get(prop, "input", {});
+  organ_rel = _rel_organ(str(get(prop, "organ", "")));
+
+  # [4] organ exists + re-lint [before schema: a broken
+  # producer invalidates downstream confidence]
+  let ot = core_read_text(organ_rel);
+  if (is_err(ot)) {
+    verdict = "ORGAN-MISSING";
+    push(problems, "organ file unreadable: " + organ_rel);
+  } else {
+    let kc = core_kin_check(organ_rel);
+    if (is_err(kc)) {
+      verdict = "ORGAN-LINT-FAIL";
+      push(problems, "core_kin_check refused");
+    } else {
+      if (get(kc, "ok", false) == false) {
+        verdict = "ORGAN-LINT-FAIL";
+        push(problems, "kin re-lint not clean: "
+             + str(get(kc, "problems", [])));
+      }
+    }
+  }
+
+  # [1b] contract coherence [incompatible keyword/type
+  # pairs are silent no-op constraints]
+  if (is_dict(contract)) {
+    for (p in _contract_coherence(contract)) {
+      push(problems, "contract: " + p);
+      if (verdict == "AUDIT-OK") { verdict = "CONTRACT-VIOLATION"; }
+    }
+  }
+
+  # [2] candidate vs output_schema
+  if (is_dict(contract) and has(contract, "output_schema")) {
+    let sp = _schema_check(cand, get(contract, "output_schema", {}),
+                           "candidate");
+    if (len(sp) > 0 and verdict == "AUDIT-OK") {
+      verdict = "CONTRACT-VIOLATION";
+    }
+    for (p in sp) { push(problems, p); }
+  } else {
+    push(problems, "contract missing output_schema");
+    if (verdict == "AUDIT-OK") { verdict = "MALFORMED-BUNDLE"; }
+  }
+
+  # [3] input keys vs input_schema
+  if (is_dict(contract) and has(contract, "input_schema")) {
+    let isch = get(contract, "input_schema", {});
+    if (_is_v2_schema(isch)) {
+      let ip = _v2_validate(inp, isch, "input", 0);
+      for (p in ip) {
+        push(problems, p);
+        if (verdict == "AUDIT-OK") { verdict = "CONTRACT-VIOLATION"; }
+      }
+    } else {
+      for (k in keys(isch)) {
+        if (k != "note" and not has(inp, k)) {
+          push(problems, "input missing schema key " + k);
+          if (verdict == "AUDIT-OK") { verdict = "CONTRACT-VIOLATION"; }
+        }
+      }
+    }
+  }
+
+  # [5] contract drift [embedded-at-staging vs on-disk now]
+  let idx = find(organ_rel, "kin/fast/");
+  if (idx >= 0) {
+    stem = slice(organ_rel, idx + 9);
+    let cut = find(stem, ".kin");
+    if (cut >= 0) { stem = slice(stem, 0, cut); }
+    let ct = core_read_text("kin/fast/" + stem + ".contract.json");
+    if (is_err(ct)) {
+      push(problems, "on-disk contract.json missing");
+      if (verdict == "AUDIT-OK") { verdict = "CONTRACT-DRIFT"; }
+    } else {
+      let cd = json_parse(ct);
+      if (is_err(cd)) {
+        push(problems, "on-disk contract.json unparseable");
+        if (verdict == "AUDIT-OK") { verdict = "CONTRACT-DRIFT"; }
+      } else {
+        if (not _jeq(get(cd, "output_schema", {}),
+                     get(contract, "output_schema", {}))) {
+          push(problems, "output_schema drifted since staging");
+          if (verdict == "AUDIT-OK") { verdict = "CONTRACT-DRIFT"; }
+        }
+        if (not _jeq(get(cd, "input_schema", {}),
+                     get(contract, "input_schema", {}))) {
+          push(problems, "input_schema drifted since staging");
+          if (verdict == "AUDIT-OK") { verdict = "CONTRACT-DRIFT"; }
+        }
+      }
+    }
+  }
+
+  # [6] evidence wall time
+  if (ev != null and not is_num(get(ev, "wall_s", null))) {
+    push(problems, "evidence wall_s missing/non-numeric");
+  }
+
+  return {"verdict": verdict, "problems": problems,
+          "organ": organ_rel, "bundle": dir};
+}
+
+fn main(args) {
+  let OUT = "kin_audit_fast_rows.jsonl";
+  let STATE = "kin_audit_fast_state.json";
+  let seen = {};
+  let st = load(STATE);
+  if (not is_err(st) and st != "") {
+    let sp = json_parse(st);
+    if (not is_err(sp) and is_dict(sp)) { seen = sp; }
+  }
+
+  let bundles = core_glob("staging/kinfast-*");
+  if (is_err(bundles)) { return bundles; }
+  let audited = 0;
+  let skipped = 0;
+  let worst = {"AUDIT-OK": 0, "CONTRACT-DRIFT": 0,
+               "CONTRACT-VIOLATION": 0, "ORGAN-LINT-FAIL": 0,
+               "ORGAN-MISSING": 0, "MALFORMED-BUNDLE": 0};
+  for (dir in bundles) {
+    if (has(seen, dir)) {
+      skipped = skipped + 1;
+      continue;
+    }
+    let res = _audit_one(dir);
+    let row = {"t": core_now(),
+               "verdict": get(res, "verdict"),
+               "family": "kin-audit-fast",
+               "bundle": dir,
+               "organ": get(res, "organ"),
+               "problems": get(res, "problems"),
+               "index": {"context": "kin-fast-quarantine",
+                         "scale": "producer-audit",
+                         "objective": "contract-honesty"}};
+    let er = core_emit_row(OUT, row);
+    if (is_err(er)) { return {"error": reason(er)}; }
+    let v = get(res, "verdict");
+    set(worst, v, get(worst, v, 0) + 1);
+    set(seen, dir, true);
+    audited = audited + 1;
+  }
+
+  # heartbeat: ledger-visible liveness every run
+  let srow = {"t": core_now(),
+              "verdict": "AUDIT-SUMMARY",
+              "family": "kin-audit-fast",
+              "bundles_seen": len(bundles),
+              "audited_new": audited,
+              "skipped_done": skipped,
+              "verdict_counts": worst,
+              "index": {"context": "kin-fast-quarantine",
+                        "scale": "producer-audit",
+                        "objective": "contract-honesty"}};
+  let se = core_emit_row(OUT, srow);
+  if (is_err(se)) { return {"error": reason(se)}; }
+  let sv = save(STATE, to_json(seen));
+  if (is_err(sv)) { return {"error": reason(sv)}; }
+
+  return {"bundles": len(bundles), "audited": audited,
+          "counts": worst};
+}

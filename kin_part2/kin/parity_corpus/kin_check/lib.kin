@@ -1,0 +1,1 @@
+fn libfn(x){ return x * 2; }

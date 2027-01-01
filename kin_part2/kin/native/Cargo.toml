@@ -1,0 +1,3 @@
+[workspace]
+members = ["kin_native"]
+resolver = "2"

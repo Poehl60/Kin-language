@@ -1,0 +1,171 @@
+# kin_verdict_audit.kin -- generic verdict re-deriver
+# [kin native build queue #3, 2026-12-26].
+#
+# function: shadow-parity as a STANDING INSTRUMENT.
+# physics_shadow re-derives specimen classifications
+# for one lane; this organ generalizes the pattern:
+# sample recent rows from ledgers whose verdict
+# logic is mechanically re-derivable, recompute the
+# verdict from the row's own fields, emit
+# VERDICT-MISMATCH when the ledgered verdict disagrees
+# with the re-derived one. a wrong verdict that
+# ships is the estate's core fear; this is the
+# continuous tripwire.
+#
+# RULES table [first-class fns as data -- the v1
+# feature dogfooding itself]: each rule takes a row
+# dict, returns expected verdict string or "SKIP"
+# when the row isn't re-derivable [meta/census rows,
+# verdicts needing state the row doesn't carry].
+#
+# v1 rule families [verified re-derivable]:
+#   yield_rows.jsonl     sterile ladder from
+#                        starts/rows/yield/xport fields
+#   kin_mutagen_rows     mutant verdict from
+#                        check_ok/cases_pass/total
+#
+# emit: kin_verdict_audit_rows.jsonl -- VERDICT-
+# MISMATCH rows [the signal] + VERDICT-AUDIT-
+# SUMMARY heartbeat each run. dedup state: each row
+# audited once [sig = file|t|verdict|lane].
+# evidence organ, never a gate.
+
+use "../core/kin_util.kin";
+
+fn _rule_yield(r) {
+  # re-derive yield_monitor sterile verdict from row
+  # fields. NO-ENTRYPOINT needs the entrypoint bit
+  # the row doesn't carry -> SKIP. census/heartbeat
+  # verdicts -> SKIP.
+  let v = str(get(r, "verdict"));
+  if (v == "yield-census" or v == "heartbeat-no-change"
+      or v == "OK-OUTPUT") { return "SKIP"; }
+  if (v == "NO-ENTRYPOINT") { return "SKIP"; }
+  let starts = get(r, "starts");
+  let rows_n = get(r, "rows");
+  let y = get(r, "yield_rows");
+  let xf = get(r, "xport_fail");
+  if (not is_num(starts) or not is_num(rows_n)
+      or not is_num(y) or not is_num(xf)) {
+    return "SKIP";
+  }
+  if (starts <= 0) { return "NO-EXEC"; }
+  if (rows_n == 0) { return "STERILE-NOOUTPUT"; }
+  if (y == 0) {
+    if (xf > 0) { return "STERILE-TRANSIENT"; }
+    return "STERILE-HOUSEKEEP";
+  }
+  return "OK";
+}
+
+fn _rule_mutagen(r) {
+  # re-derive kin_mutagen verdict from gate fields
+  let v = str(get(r, "verdict"));
+  if (starts(v, "MUTAGEN-")) { return "SKIP"; }
+  let ck = get(r, "check_ok");
+  let np = get(r, "cases_pass");
+  let nt = get(r, "cases_total");
+  if (not is_bool(ck) or not is_num(np) or not is_num(nt)) {
+    return "SKIP";
+  }
+  if (not ck) { return "MUTANT-INVALID"; }
+  if (nt == 0) { return "MUTANT-CHECK-OK"; }
+  if (np == nt) { return "MUTANT-SURVIVES"; }
+  return "MUTANT-KILLED";
+}
+
+fn _sig_of(file, r) {
+  return file + "|" + str(get(r, "t")) + "|"
+         + str(get(r, "verdict")) + "|"
+         + str(get(r, "lane"));
+}
+
+fn main(args) {
+  let OUT = "kin_verdict_audit_rows.jsonl";
+  let STATE = "kin_verdict_audit_state.json";
+  let TAIL_N = 200;
+
+  # RULES as data: ledger file -> rule fn [first-class
+  # fns in a dict, invoked via call-expression -- the
+  # v1 feature dogfooding itself]. ledgers without a
+  # re-derivable rule are simply absent.
+  let RULES = {"yield_rows.jsonl": _rule_yield,
+               "kin_mutagen_rows.jsonl": _rule_mutagen,
+               "yield_monitor_kin_rows.jsonl":
+                 _rule_yield};
+
+  let state = {};
+  let sraw = load(STATE);
+  if (not is_err(sraw)) {
+    let st = json_parse(sraw);
+    if (is_dict(st)) { state = st; }
+  }
+
+  let audited = 0;
+  let matches = 0;
+  let mismatches = 0;
+  let skips = 0;
+
+  for (file in keys(RULES)) {
+    let rule = get(RULES, file);
+    let tl = core_tail_jsonl(file, TAIL_N);
+    if (is_err(tl)) { continue; }
+    let rows = get(tl, "rows");
+    for (r in rows) {
+      if (not is_dict(r)) { continue; }
+      let sig = _sig_of(file, r);
+      if (has(state, sig)) { continue; }
+      set(state, sig, 1);
+      audited = audited + 1;
+      let expected = rule(r);
+      if (expected == "SKIP") {
+        skips = skips + 1;
+        continue;
+      }
+      let actual = str(get(r, "verdict"));
+      if (actual == expected) {
+        matches = matches + 1;
+      } else {
+        mismatches = mismatches + 1;
+        let orow = {"t": core_now(),
+                    "verdict": "VERDICT-MISMATCH",
+                    "family": "kin-verdict-audit",
+                    "file": file,
+                    "row_t": get(r, "t"),
+                    "lane": get(r, "lane"),
+                    "ledgered": actual,
+                    "rederived": expected,
+                    "row": r,
+                    "index": {"context": "kin-verdict-audit",
+                              "scale": "verdict-rederive",
+                              "objective": "parity-tripwire"}};
+        let er = core_emit_row(OUT, orow);
+        if (is_err(er)) { return {"error": reason(er)}; }
+      }
+    }
+  }
+
+  let srow = {"t": core_now(),
+              "verdict": "VERDICT-AUDIT-SUMMARY",
+              "family": "kin-verdict-audit",
+              "files_ruled": len(keys(RULES)),
+              "rows_audited": audited,
+              "matches": matches,
+              "mismatches": mismatches,
+              "skips": skips,
+              "index": {"context": "kin-verdict-audit",
+                        "scale": "verdict-rederive",
+                        "objective": "parity-tripwire"}};
+  let se = core_emit_row(OUT, srow);
+  if (is_err(se)) { return {"error": reason(se)}; }
+
+  let sv = save(STATE, to_json(state));
+  if (is_err(sv)) { return {"error": reason(sv)}; }
+
+  print("[kin_verdict_audit] audited=" + str(audited)
+        + " match=" + str(matches)
+        + " MISMATCH=" + str(mismatches)
+        + " skip=" + str(skips));
+  return {"audited": audited, "matches": matches,
+          "mismatches": mismatches, "skips": skips};
+}

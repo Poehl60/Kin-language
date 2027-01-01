@@ -1,0 +1,6 @@
+{
+  "input_schema": {"note": "any dict -- probe accepts all"},
+  "output_schema": {"keys": "list", "count": "int", "first_key": "str"},
+  "llm": false,
+  "note": "machinery selftest -- not a real producer"
+}

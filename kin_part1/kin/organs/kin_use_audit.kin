@@ -1,0 +1,338 @@
+# kin_use_audit.kin -- use-graph + duplication auditor
+# [kin native build queue #2, 2026-12-26].
+#
+# function: audit the kin module system estate-wide.
+#   1. USE-GRAPH -- census every `use "path"` directive
+#      across kin/*/*.kin, resolve file-dir-relative
+#      then cwd-relative [interpreter semantics], build
+#      the dependency graph, detect cycles-at-scale
+#      [load-time check only sees one file's chain].
+#   2. DUP-CENSUS -- extract every fn body per file,
+#      normalize [strip comments + whitespace], sha via
+#      core_sha256, group identical bodies across
+#      DIFFERENT files -> the copy-paste drift `use`
+#      was built to kill.
+#
+# emit: kin_use_audit_rows.jsonl -- USE-GRAPH-SUMMARY
+# heartbeat [content-sig dedupe] + USE-CYCLE /
+# DUP-FLAG rows for NEW findings only [state-tracked].
+#
+# bounds: scope = kin/*/*.kin [live tree; paper/staging
+# excluded by glob]; brace-matching is char-scan
+# [braces inside string literals can confuse it --
+# rare in organs, noted]; normalization strips '#'
+# comments line-wise [a '#' inside a string literal
+# truncates that line -- cosmetic, affects dup
+# fingerprint only].
+
+use "../core/kin_util.kin";
+
+fn _uses_of(src) {
+  # extract use "path" directives from source text
+  let out = [];
+  let lines = split(src, "\n");
+  for (l in lines) {
+    let s = strip(l);
+    if (starts(s, "use ") and contains(s, "\"")) {
+      let p1 = find(s, "\"");
+      let p2 = find(s, "\"", p1 + 1);
+      if (p1 >= 0 and p2 > p1) {
+        push(out, strip(slice(s, p1 + 1, p2)));
+      }
+    }
+  }
+  return out;
+}
+
+fn _resolve(from_file, used) {
+  # interpreter semantics: file-dir-relative then
+  # cwd-relative. returns resolved path or null.
+  let slash = find(from_file, "/");
+  # find LAST slash via rfind-ish scan
+  let last = -1;
+  for (i in range(len(from_file))) {
+    if (slice(from_file, i, i + 1) == "/") { last = i; }
+  }
+  let dir = ".";
+  if (last > 0) { dir = slice(from_file, 0, last); }
+  # [2026-12-28 guard-compat]: kin_lang._path_ok refuses '..'
+  # segments in load() [ESCAPE-READ guard 12-27] -- but
+  # organs/../core/x resolves IN-CWD, which the guard's own
+  # spec allows; the refusal keys on the raw string. strip
+  # leading '../' against dir's parent segments textually so
+  # load() only ever sees normalized in-cwd paths.
+  let ups = 0;
+  let rest = used;
+  for (k in range(8)) {
+    if (not starts(rest, "../")) { break; }
+    ups = ups + 1;
+    rest = slice(rest, 3, len(rest));
+  }
+  if (ups > 0) {
+    for (k in range(ups)) {
+      let ls = -1;
+      for (i in range(len(dir))) {
+        if (slice(dir, i, i + 1) == "/") { ls = i; }
+      }
+      if (ls > 0) { dir = slice(dir, 0, ls); }
+    }
+  }
+  let cand = dir + "/" + rest;
+  let t = load(cand);
+  if (not is_err(t)) { return cand; }
+  t = load(rest);
+  if (not is_err(t)) { return rest; }
+  return null;
+}
+
+fn _norm_body(body) {
+  # strip comments + all whitespace runs -> canonical
+  # fingerprint text. line-wise '#' cut [bound noted
+  # in header]; whitespace collapse via join of
+  # stripped non-empty lines.
+  let lines = split(body, "\n");
+  let parts = [];
+  for (l in lines) {
+    let h = find(l, "#");
+    if (h >= 0) { l = slice(l, 0, h); }
+    let s = strip(l);
+    if (len(s) > 0) { push(parts, s); }
+  }
+  return join(parts, " ");
+}
+
+fn _fns_of(src) {
+  # extract {name, sha} per fn via brace-matched body
+  # scan. char-scan depth counter; strings not
+  # honored [bound noted].
+  let out = [];
+  let pos = 0;
+  let L = len(src);
+  for (i in range(100000)) {
+    let fi = find(src, "fn ", pos);
+    if (fi < 0 or fi >= L) { break; }
+    # ensure 'fn ' starts a definition [line-start or
+    # after '{'/newline -- cheap guard: preceding char
+    # is not alphanumeric]
+    let pre = "";
+    if (fi > 0) { pre = slice(src, fi - 1, fi); }
+    if (len(pre) > 0
+        and (contains("abcdefghijklmnopqrstuvwxyz"
+                      + "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                      + "0123456789_", pre))) {
+      pos = fi + 3;
+      continue;
+    }
+    let par = find(src, "(", fi);
+    if (par < 0) { break; }
+    let name = strip(slice(src, fi + 3, par));
+    let b = find(src, "{", par);
+    if (b < 0) { break; }
+    let depth = 0;
+    let k = b;
+    let endpos = -1;
+    for (j in range(b, L)) {
+      let ch = slice(src, j, j + 1);
+      if (ch == "{") { depth = depth + 1; }
+      if (ch == "}") {
+        depth = depth - 1;
+        if (depth == 0) { endpos = j; break; }
+      }
+    }
+    if (endpos < 0) { break; }
+    let body = slice(src, b, endpos + 1);
+    let sha = core_sha256(_norm_body(body));
+    push(out, {"name": name, "sha": sha});
+    pos = endpos + 1;
+  }
+  return out;
+}
+
+fn _dfs_cycle(path, adj, color) {
+  # iterative-ish DFS via recursion: color 0=unvisited
+  # 1=in-stack 2=done. returns true if cycle reachable
+  if (get(color, path) == 2) { return false; }
+  if (get(color, path) == 1) { return true; }
+  set(color, path, 1);
+  let deps = get(adj, path);
+  if (is_list(deps)) {
+    for (d in deps) {
+      if (_dfs_cycle(d, adj, color)) { return true; }
+    }
+  }
+  set(color, path, 2);
+  return false;
+}
+
+fn main(args) {
+  let OUT = "kin_use_audit_rows.jsonl";
+  let STATE = "kin_use_audit_state.json";
+
+  let files = core_glob("kin/*/*.kin");
+  if (is_err(files)) { return {"error": reason(files)}; }
+  if (len(files) == 0) {
+    return {"error": "no kin/*/*.kin files"};
+  }
+
+  let adj = {};
+  let fn_index = {};   # sha -> [{file, name}]
+  let edges = 0;
+  let n_fns = 0;
+
+  for (f in files) {
+    let src = load(f);
+    if (is_err(src)) { continue; }
+    # use-graph
+    let uses = _uses_of(src);
+    let deps = [];
+    for (u in uses) {
+      let r = _resolve(f, u);
+      if (not is_null(r)) {
+        push(deps, r);
+        edges = edges + 1;
+      }
+    }
+    set(adj, f, deps);
+    # fn census
+    let fns = _fns_of(src);
+    n_fns = n_fns + len(fns);
+    for (fn in fns) {
+      let sha = get(fn, "sha");
+      if (not has(fn_index, sha)) {
+        set(fn_index, sha, []);
+      }
+      let grp = get(fn_index, sha);
+      push(grp, {"file": f, "name": get(fn, "name")});
+    }
+  }
+
+  # cycle detection over resolved graph
+  let color = {};
+  let cycles = [];
+  for (f in files) {
+    if (has(adj, f) and _dfs_cycle(f, adj, color)) {
+      # record one row per file that reaches a cycle
+      push(cycles, f);
+    }
+  }
+
+  # dup groups: sha shared by >1 DISTINCT file
+  let dups = [];
+  for (sha in keys(fn_index)) {
+    let grp = get(fn_index, sha);
+    let distinct = {};
+    for (e in grp) { set(distinct, get(e, "file"), 1); }
+    if (len(keys(distinct)) > 1) {
+      let flist = [];
+      let nlist = [];
+      for (e in grp) {
+        push(flist, get(e, "file") + ":"
+                    + str(get(e, "name")));
+      }
+      push(dups, {"sha": slice(sha, 0, 12),
+                  "members": flist});
+    }
+  }
+
+  # state: known dup sigs + cycle sigs -> flag only NEW
+  let state = {};
+  let sraw = load(STATE);
+  if (not is_err(sraw)) {
+    let st = json_parse(sraw);
+    if (is_dict(st)) { state = st; }
+  }
+  if (not has(state, "dups")) { set(state, "dups", {}); }
+  if (not has(state, "cycles")) { set(state, "cycles", {}); }
+  let dups_state = get(state, "dups");
+  let cyc_state = get(state, "cycles");
+  let new_dups = 0;
+  let new_cycles = 0;
+
+  for (d in dups) {
+    let sig = get(d, "sha");
+    if (not has(dups_state, sig)) {
+      set(dups_state, sig, 1);
+      new_dups = new_dups + 1;
+      let orow = {"t": core_now(),
+                  "verdict": "DUP-FLAG",
+                  "family": "kin-use-audit",
+                  "sha": sig,
+                  "members": get(d, "members"),
+                  "note": "identical fn body across files"
+                          + " -- use-directive candidate",
+                  "index": {"context": "kin-use-audit",
+                            "scale": "module-graph",
+                            "objective": "duplication-drift"}};
+      let er = core_emit_row(OUT, orow);
+      if (is_err(er)) { return {"error": reason(er)}; }
+    }
+  }
+  for (c in cycles) {
+    let sig = "cycle:" + c;
+    if (not has(cyc_state, sig)) {
+      set(cyc_state, sig, 1);
+      new_cycles = new_cycles + 1;
+      let orow = {"t": core_now(),
+                  "verdict": "USE-CYCLE",
+                  "family": "kin-use-audit",
+                  "file": c,
+                  "note": "use-chain reaches a cycle"
+                          + " at estate scale",
+                  "index": {"context": "kin-use-audit",
+                            "scale": "module-graph",
+                            "objective": "cycle-detection"}};
+      let er = core_emit_row(OUT, orow);
+      if (is_err(er)) { return {"error": reason(er)}; }
+    }
+  }
+
+  # summary heartbeat [content-sig dedupe]
+  let census = {"kin_files": len(files), "use_edges": edges,
+                "fns_censused": n_fns,
+                "dup_groups": len(dups),
+                "cycle_files": len(cycles),
+                "new_dups": new_dups,
+                "new_cycles": new_cycles};
+  let sig = to_json(census);
+  let prev = "";
+  if (has(state, "sig")) { prev = str(get(state, "sig")); }
+  if (sig == prev) {
+    let hrow = {"t": core_now(),
+                "verdict": "heartbeat-no-change",
+                "note": "identical use-audit census"
+                        + " [pattern-16 dedupe]",
+                "index": {"context": "kin-use-audit",
+                          "scale": "module-graph",
+                          "objective": "module-audit"}};
+    let he = core_emit_row(OUT, hrow);
+    if (is_err(he)) { return {"error": reason(he)}; }
+  } else {
+    let crow = {"t": core_now(),
+                "verdict": "USE-GRAPH-SUMMARY"};
+    for (k in keys(census)) { set(crow, k, get(census, k)); }
+    set(crow, "index", {"context": "kin-use-audit",
+                        "scale": "module-graph",
+                        "objective": "module-audit"});
+    let ce = core_emit_row(OUT, crow);
+    if (is_err(ce)) { return {"error": reason(ce)}; }
+    set(state, "sig", sig);
+  }
+  let sv = save(STATE, to_json(state));
+  if (is_err(sv)) { return {"error": reason(sv)}; }
+
+  print("[kin_use_audit] files=" + str(len(files))
+        + " edges=" + str(edges) + " fns=" + str(n_fns)
+        + " dup_groups=" + str(len(dups))
+        + " cycle_files=" + str(len(cycles))
+        + " new=" + str(new_dups + new_cycles));
+  for (d in dups) {
+    print("  DUP " + str(get(d, "sha")) + " "
+          + join(get(d, "members"), " | "));
+  }
+  for (c in cycles) {
+    print("  CYCLE " + c);
+  }
+  return {"files": len(files), "edges": edges,
+          "fns": n_fns, "dups": len(dups),
+          "cycles": len(cycles)};
+}

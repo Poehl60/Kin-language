@@ -1,0 +1,129 @@
+# physics_shadow.kin -- kin shadow-verdict for verify_physics
+# [P1 adoption, 2026-12-26]. SECOND production consumer of
+# kin judgment after selfwork idx5.
+#
+# WHAT IT DOES: reads the tail of verification_ledger.jsonl,
+# re-derives the specimen classification from the row's own
+# aggregate fields USING KIN SEMANTICS, and emits a shadow
+# row carrying lane_verdict vs kin_verdict + match flag.
+# The lane's python classifier is NOT re-run -- kin judges
+# the same evidence independently. disagreement =
+# SHADOW-MISMATCH, a named ledgerable event.
+#
+# THE PORTED RULE [verify_physics.verify_specimen]:
+#   pos_count = round(frac_positive * n_meas)
+#   pos_count >= 2                  -> chaotic-attractor-present
+#   l1 < -0.01  [l1 IS meas.max(), so max<-0.01 <=> ALL neg]
+#                                 -> contracting-verified
+#   pos_count == 1                  -> INDETERMINATE-single-positive
+#   else                            -> marginal-zero
+# rows lacking l1/n_meas/frac_positive -> UNSCORABLE
+# [escape-or-degenerate, REFUSED-unloadable, wave/heartbeat]
+#
+# run from PROJECT ROOT [paths are cwd-relative]:
+#   ./kin run organs/physics_shadow.kin
+#   ./kin run organs/physics_shadow.kin verification_ledger.jsonl out.jsonl
+# dedup: .physics_shadow state next to out ledger -- each
+# specimen file scored once, append-only shadow ledger.
+
+use "../core/kin_util.kin";
+
+fn _classify(row) {
+  if (not has(row, "l1") or not has(row, "n_meas")
+      or not has(row, "frac_positive")) {
+    return "UNSCORABLE";
+  }
+  let n = get(row, "n_meas");
+  let frac = get(row, "frac_positive");
+  let l1 = get(row, "l1");
+  if (not is_num(n) or not is_num(frac) or not is_num(l1)) {
+    return "UNSCORABLE";
+  }
+  let pc = round(frac * n);
+  if (is_err(pc)) { return "UNSCORABLE"; }
+  let pos_count = pc;
+  if (pos_count >= 2) { return "chaotic-attractor-present"; }
+  if (l1 < -0.01) { return "contracting-verified"; }
+  if (pos_count == 1) { return "INDETERMINATE-single-positive"; }
+  return "marginal-zero";
+}
+
+fn main(args) {
+  let ledger = _arg(args, 0, "verification_ledger.jsonl");
+  let out = _arg(args, 1, "physics_shadow_rows.jsonl");
+  # tail window must reach the paf-physics rows -- they are
+  # OLDER than the neutral-specimen flood at the tail.
+  # default covers the full current ledger; arg 3 overrides.
+  let tail_n = 10000;
+  if (len(args) > 2) {
+    let tv = int(args[2]);
+    if (not is_err(tv)) { tail_n = tv; }
+  }
+  let state_path = out + ".state.json";
+
+  let st = {"done": []};
+  let raw = load(state_path);
+  if (not is_err(raw)) {
+    let p = json_parse(raw);
+    if (not is_err(p) and is_dict(p) and has(p, "done")) {
+      st = p;
+    }
+  }
+  let done = {};
+  for (f in get(st, "done")) { set(done, f, 1); }
+
+  let tail = core_tail_jsonl(ledger, tail_n);
+  if (is_err(tail)) {
+    return {"error": reason(tail), "scored": 0};
+  }
+  let rows = get(tail, "rows");
+  let n_done = 0;
+  let n_unscorable = 0;
+  let mismatches = [];
+  for (r in rows) {
+    if (not is_dict(r)) { continue; }
+    if (not has(r, "file") or not has(r, "verdict")) {
+      continue;
+    }
+    let fname = get(r, "file");
+    if (has(done, fname)) { continue; }
+    let lane_v = get(r, "verdict");
+    let k_v = _classify(r);
+    # UNSCORABLE rows are outside kin's jurisdiction
+    # [evo/neutral families, different taxonomies] --
+    # counted, never ledgered. shadow ledger carries
+    # parity evidence only.
+    if (k_v == "UNSCORABLE") {
+      set(done, fname, 1);
+      n_unscorable = n_unscorable + 1;
+      continue;
+    }
+    let match = "SHADOW-MATCH";
+    if (k_v != lane_v) {
+      match = "SHADOW-MISMATCH";
+      push(mismatches, fname);
+    }
+    let orow = {"t": core_now(), "verdict": match,
+                "file": fname,
+                "lane_verdict": lane_v,
+                "kin_verdict": k_v,
+                "family": "paf-physics-shadow",
+                "index": {"context": "physics-shadow",
+                          "scale": "ledger-tail",
+                          "objective": "kin-vs-lane-parity"}};
+    let er = core_emit_row(out, orow);
+    if (is_err(er)) {
+      return {"error": reason(er), "scored": n_done};
+    }
+    set(done, fname, 1);
+    n_done = n_done + 1;
+  }
+  let keys_done = keys(done);
+  let sv = save(state_path, to_json({"done": keys_done}));
+  if (is_err(sv)) {
+    return {"error": reason(sv), "scored": n_done};
+  }
+  return {"scored": n_done, "unscorable": n_unscorable,
+          "mismatches": mismatches,
+          "ledger": ledger, "out": out};
+}

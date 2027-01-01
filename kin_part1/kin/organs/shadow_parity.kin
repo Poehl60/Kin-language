@@ -1,0 +1,171 @@
+# shadow_parity.kin -- twin-parity watcher
+# [section-unfusing instrument 2026-12-27].
+#
+# function: per admitted kin shadow lane, diff
+# the python twin's latest census row against
+# the kin lane's latest census row on SHARED
+# fields [volatile keys excluded]. N
+# consecutive PARITY-GREEN cycles -> python
+# twin is retirable [retirement stays analyst
+# doctrine; this organ makes the window
+# visible].
+#
+# pairs: python ledger -> kin ledger
+#   [active shadow pairs only -- retired twins
+#    leave the window; add each new port here
+#    during its shadow phase]
+#   tool_census     -> tool_census_kin
+#   plan_forge      -> plan_forge_kin [forge_*]
+#   yardstick_monitor -> yardstick_monitor_kin
+#   goal_deck       -> goal_deck_kin
+#   state_audit     -> state_audit_kin
+#   tautology_screen -> tautology_screen_kin
+#   [scan_cost + provenance_dag retired 2026-12-27
+#    -- left the window per doctrine above]
+#
+# verdicts per pair: PARITY-GREEN [all shared
+# fields equal] / PARITY-DRIFT [named diffs] /
+# PARITY-MISSING [either ledger absent or no
+# non-heartbeat row]. emit:
+# shadow_parity_rows.jsonl via dedupe heartbeat.
+# advisory instrument, never a gate.
+
+fn _latest_real(path) {
+  # last non-heartbeat row -> dict or null
+  let res = core_tail_jsonl(path, 50);
+  if (is_err(res)) { return null; }
+  let rows = get(res, "rows", []);
+  for (i in range(len(rows) - 1, -1, -1)) {
+    let r = rows[i];
+    let v = str(get(r, "verdict", ""));
+    if (not contains(v, "heartbeat")) { return r; }
+  }
+  return null;
+}
+
+fn _volatile(k) {
+  # measurement fields only: t/elapsed are clock,
+  # emit is the channel result, row_class/
+  # exposure_grade are row-envelope metadata where
+  # kin deliberately uses its own convention
+  # [census vs python emit_row default] --
+  # documented divergence, not measurement drift
+  return (k == "t" or k == "elapsed_s" or
+          k == "emit" or k == "selftest_row" or
+          k == "row_class" or k == "exposure_grade"
+          or k == "core_version" or k == "age_h");
+}
+
+fn _diff(a, b, path, out) {
+  # recursive diff -> appends "path: py=X kin=Y"
+  # strings; dicts recurse on shared keys,
+  # lists compare elementwise to min len +
+  # length flag
+  if (type(a) != type(b)) {
+    push(out, path + ": TYPE py=" + type(a)
+          + " kin=" + type(b));
+    return null;
+  }
+  if (type(a) == "dict") {
+    for (k in keys(a)) {
+      if (_volatile(k)) { continue; }
+      if (has(b, k)) {
+        _diff(get(a, k), get(b, k),
+              path + "." + k, out);
+      }
+    }
+    return null;
+  }
+  if (type(a) == "list") {
+    let n = min(len(a), len(b));
+    for (i in range(0, n)) {
+      _diff(a[i], b[i], path + "[" + str(i) + "]",
+            out);
+    }
+    if (len(a) != len(b)) {
+      push(out, path + ".len: py=" + str(len(a))
+            + " kin=" + str(len(b)));
+    }
+    return null;
+}
+  if (a != b) {
+    push(out, path + ": py=" + str(a)
+          + " kin=" + str(b));
+  }
+}
+
+fn _pair_verdict(py_led, ki_led) {
+  let pa = _latest_real(py_led);
+  let pb = _latest_real(ki_led);
+  if (pa == null or pb == null) {
+    return {"verdict": "PARITY-MISSING",
+            "py_ledger": py_led,
+            "kin_ledger": ki_led};
+  }
+  let diffs = [];
+  for (k in keys(pa)) {
+    if (_volatile(k)) { continue; }
+    if (has(pb, k)) {
+      _diff(get(pa, k), get(pb, k), k, diffs);
+    }
+  }
+  let v = "PARITY-GREEN";
+  if (len(diffs) > 0) { v = "PARITY-DRIFT"; }
+  return {"verdict": v,
+          "py_ledger": py_led,
+          "kin_ledger": ki_led,
+          "n_diffs": len(diffs),
+          "diffs": diffs[0:min(len(diffs), 10)],
+          "py_t": get(pa, "t", null),
+          "kin_t": get(pb, "t", null)};
+}
+
+fn main(args) {
+  let t0 = core_now();
+  let CODE = "kin/organs/shadow_parity.kin";
+  let OUT = "shadow_parity_rows.jsonl";
+  let PAIRS = [
+    ["tool_census_rows.jsonl",
+     "tool_census_kin_rows.jsonl"],
+    ["forge_rows.jsonl",
+     "forge_kin_rows.jsonl"],
+    ["yardstick_monitor_rows.jsonl",
+     "yardstick_monitor_kin_rows.jsonl"],
+    ["goal_deck_rows.jsonl",
+     "goal_deck_kin_rows.jsonl"],
+    ["state_audit_rows.jsonl",
+     "state_audit_kin_rows.jsonl"],
+    ["tautology_rows.jsonl",
+     "tautology_screen_kin_rows.jsonl"]];
+  let results = [];
+  let green = 0;
+  for (pr in PAIRS) {
+    let r = _pair_verdict(pr[0], pr[1]);
+    push(results, r);
+    if (get(r, "verdict") == "PARITY-GREEN") {
+      green = green + 1;
+    }
+  }
+  let row = {"kind": "shadow-parity",
+             "verdict": "CENSUS",
+             "t": core_now(),
+             "index": {"context": "shadow-parity",
+                "scale": "kin-twin-pairs",
+                "objective": "twin retirement "
+                  + "window evidence"},
+             "n_pairs": len(PAIRS),
+             "n_green": green,
+             "pairs": results,
+             "elapsed_s":
+               round(core_now() - t0, 2),
+             "row_class": "census",
+             "exposure_grade": "immune"};
+  let er = core_dedupe_emit(
+      "shadow_parity", OUT, row,
+      "parity state unchanged", CODE);
+  if (is_err(er)) { return er; }
+  return {"n_pairs": len(PAIRS),
+          "n_green": green,
+          "pairs": results,
+          "emit": er};
+}
