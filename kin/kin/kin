@@ -1,8 +1,0 @@
-#!/bin/sh
-# kin -- estate organ language CLI [2026-12-26]
-# usage: kin/kin run file.kin [args] | kin/kin abi file.kin | kin/kin check file.kin | kin/kin bench ...
-DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PY="$DIR/venv/bin/python"
-[ -x "$PY" ] || PY="$DIR/../venv/bin/python"
-[ -x "$PY" ] || PY=python3
-exec "$PY" "$DIR/kin_lang.py" "$@"
