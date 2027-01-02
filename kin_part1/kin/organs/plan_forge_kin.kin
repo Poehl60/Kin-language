@@ -1,0 +1,132 @@
+# plan_forge_kin.kin -- kin port of plan_forge.py
+# [Wave A shadow conversion 2026-12-27].
+#
+# mechanical plan instantiation [NO llm]: friction-data
+# + positive-pattern templates instantiate mechanically.
+# the loop: estate friction OBSERVED -> template
+# instantiated with evidence attached -> staged
+# proposal -> devin tests -> analyst judges.
+# v1 template family: battery-strengthening from
+# mutation-survivor evidence.
+#
+# engine-room edges: core_tail_jsonl, core_makedirs,
+# core_now, save, core_emit_row. judgment all kin.
+#
+# shadow phase: emits forge_kin_rows.jsonl parallel to
+# python's forge_rows.jsonl; proposal.json artifacts
+# land in the same staging/plan-battery-<mod>/ dirs
+# [last writer wins -- python and kin produce the same
+# plan shape; kin writes compact json vs python
+# indent=1, semantically identical].
+
+fn _uniq_sorted(xs) {
+  # sorted-set semantics: sort then drop adjacent dups
+  let s = sort(xs);
+  let out = [];
+  let prev = null;
+  let have_prev = false;
+  for (x in s) {
+    if (have_prev and x == prev) { continue; }
+    push(out, x);
+    prev = x;
+    have_prev = true;
+  }
+  return out;
+}
+
+fn _count_kind(survivors, needle) {
+  let n = 0;
+  for (s in survivors) {
+    let k = get(s, "kind", "");
+    if (contains(k, needle)) { n = n + 1; }
+  }
+  return n;
+}
+
+fn _lines_of(survivors) {
+  let xs = [];
+  for (s in survivors) {
+    let ln = get(s, "line", null);
+    if (ln != null) { push(xs, ln); }
+  }
+  return _uniq_sorted(xs);
+}
+
+fn _forge_plan(row, survivors) {
+  let mod = get(row, "module", null);
+  let lines = _lines_of(survivors);
+  let worst8 = slice(lines, 0, 8);
+  let worst4 = slice(lines, 0, 4);
+  let boundary = _count_kind(survivors, "compare-flip");
+  let arith = _count_kind(survivors, "arith-swap");
+  let score = get(row, "mutation_score", null);
+  let plan = {
+    "kind": "plan-proposal",
+    "status": "pending-devin-test",
+    "staged_at": str(core_now()),
+    "target": mod,
+    "title": "battery-strengthening: " + str(mod) +
+             " [mutation score " + str(score) + "]",
+    "evidence": {
+      "mutation_score": score,
+      "survivor_count": len(survivors),
+      "boundary_flips_unconvicted": boundary,
+      "arith_swaps_unconvicted": arith,
+      "worst_lines": worst8},
+    "skeleton": [
+      "[1] classify survivors first [mutation doctrine: survivor != gap automatically -- benign-equivalent vs boundary-precision vs path-outcome-masking]",
+      "[2] for TRUE gaps: add boundary-probing fixtures at lines " + str(worst4) + " [positive-6 execution evidence]",
+      "[3] add path-level assertions where outcome-masking found [the deep class]",
+      "[4] re-run mutation_runner: score must rise or the additions are theater [control-conviction positive-1]",
+      "[5] devin tests: verify each fixture convicts its mutant red-first before accepting"],
+    "note": "template+data instantiation, zero generation. analyst judges shape; evidence chain verifiable mechanically."};
+  return plan;
+}
+
+fn main(args) {
+  let res = core_tail_jsonl("mutation_rows.jsonl", 100000);
+  let rows = [];
+  if (not is_err(res)) {
+    rows = get(res, "rows", []);
+  }
+  # [python: FileNotFoundError -> plans=[]; kin:
+  #  unreadable ledger -> rows=[] same effect]
+
+  let plans = [];
+  let seen = {};
+  for (row in rows) {
+    let mod = get(row, "module", null);
+    let surv = get(row, "survivors", null);
+    let has_surv = (surv != null and len(surv) > 0);
+    if (mod == null or not has_surv or has(seen, mod)) {
+      continue;
+    }
+    set(seen, mod, true);
+    let plan = _forge_plan(row, surv);
+    let out = "staging/plan-battery-" + str(mod);
+    let er = core_makedirs(out);
+    if (is_err(er)) { return er; }
+    let sp = save(out + "/proposal.json", to_json(plan));
+    if (is_err(sp)) { return sp; }
+    push(plans, plan);
+    print("[forge] " + get(plan, "title", "") +
+          ": staged plan-battery-" + str(mod));
+  }
+
+  let targets = [];
+  for (p in plans) {
+    push(targets, get(p, "target", null));
+  }
+  let row = {"t": core_now(),
+             "kind": "forge-pass",
+             "plans_staged": len(plans),
+             "targets": slice(targets, 0, 10)};
+  # python bypasses emit_row [row has no verdict/index --
+  # pre-gate ledger contract]; kin uses the named raw
+  # append edge so the shadow row shape is IDENTICAL.
+  let er2 = core_append_jsonl("forge_kin_rows.jsonl", row);
+  if (is_err(er2)) { return er2; }
+
+  return {"plans_staged": len(plans),
+          "targets": slice(targets, 0, 10)};
+}

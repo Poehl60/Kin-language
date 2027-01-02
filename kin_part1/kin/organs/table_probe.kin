@@ -1,0 +1,76 @@
+# table_probe.kin -- GAP-1 consumer proof organ [2026-12-31].
+#
+# function: prove the core_table_* edges end-to-end on a real
+# estate ledger -- scan_cost_rows.jsonl as a jsonl table.
+# exercises all four edges in one pass:
+#   core_table_load  : ledger -> wire table [bounded, visible
+#                      truncation]
+#   core_group_agg   : bytes summed+counted per verdict family
+#   core_rolling     : causal rolling mean of bytes [window 5]
+#   core_table_join  : group summary joined back onto a fresh
+#                      copy of itself [self-join on verdict key
+#                      proves the join wire round-trip]
+#
+# out: table_probe_rows.jsonl -- TABLE-PROBE row per run with
+# the computed evidence. evidence organ, never a gate. the
+# numbers are mechanical transcription of ledger content --
+# zero judgment, so a wrong number IS an edge defect.
+
+use "../core/kin_util.kin";
+
+fn main(args) {
+  let OUT = "table_probe_rows.jsonl";
+  let src = _arg(args, 0, "scan_cost_rows.jsonl");
+  let maxr = 2000;
+
+  # edge 1: load
+  let t = core_table_load(src, maxr);
+  if (is_err(t)) { return {"error": reason(t)}; }
+  if (not has(t, "cols")) { return {"error": "load: no cols"}; }
+  # edge 2: group_agg -- bytes summed and counted per verdict
+  let g = core_group_agg(t, "verdict",
+                         {"bytes": "sum", "rows": "sum"});
+  if (is_err(g)) { return {"error": reason(g)}; }
+  let gn = get(g, "n");
+
+  # edge 3: rolling -- causal mean of bytes, window 5
+  let rl = core_rolling(t, "bytes", 5, "mean");
+  if (is_err(rl)) { return {"error": reason(rl)}; }
+  let vals = get(rl, "values");
+  let nvals = len(vals);
+  let last_v = vals[nvals - 1];
+  let warmup_nulls = 0;
+  for (v in vals) {
+    if (is_null(v)) { warmup_nulls = warmup_nulls + 1; }
+  }
+
+  # edge 4: join -- group summary self-joined on verdict key
+  let j = core_table_join(g, g, "verdict", "inner");
+  if (is_err(j)) { return {"error": reason(j)}; }
+  let jn = get(j, "n");
+
+  # cross-check: self-join on unique keys must preserve n
+  let join_consistent = (jn == gn);
+
+  let row = {"t": core_now(),
+             "verdict": "TABLE-PROBE",
+             "family": "table-probe",
+             "src": src,
+             "loaded_n": get(t, "n"),
+             "truncated": get(t, "truncated"),
+             "nullified": get(t, "nullified"),
+             "groups": gn,
+             "rolling_last": last_v,
+             "rolling_warmup_nulls": warmup_nulls,
+             "join_n": jn,
+             "join_consistent": join_consistent,
+             "index": {"context": "table-probe",
+                       "scale": "edge-proof",
+                       "objective": "gap1-consumer"}};
+  let er = core_emit_row(OUT, row);
+  if (is_err(er)) { return {"error": reason(er)}; }
+
+  return {"loaded": get(t, "n"), "groups": gn,
+          "join_consistent": join_consistent,
+          "rolling_last": last_v};
+}

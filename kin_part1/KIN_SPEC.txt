@@ -1,0 +1,1430 @@
+KIN SPEC v2.1 -- ENDSTATE [2026-12-31]
+=====================================================
+status: RATIFIED 2026-12-31 [analyst ruling: "if
+kin can do almost everything do v2.1"]. v2.1 =
+v2.0 contract surface + sections 5e/5f/5g +
+MINOR amendments a-z folded into normative
+text. ENDSTATE: kin_native is THE interpreter;
+kin_lang.py oracle RETIRED [time-box closed per
+S1-B ruling -- sunset trigger was this bump].
+post-v2.1 verification stack: parity_corpus/
+[float repr, kin_check fixtures, sem battery,
+organ goldens] + organ_census native leg +
+spec sections 0-8. changes require: native edit
++ spec edit in the same commit + parity corpus
+GREEN [versioning rule section 7].
+
+v2.0 = v1.0 normative text + ALL changelog semantics
+[PATCh/MINOR a-p] folded into the sections they
+belong to. the CHANGELOG section is retained for
+provenance only -- normative meaning now lives in
+sections 0-8, not in amendment order. paired
+authoritative sources [v2.0 era]:
+  kin/kin_lang.py   [interpreter -- RETIRED v2.1]
+  kin/KIN_SPEC.txt  [this file -- contract truth]
+  kin/native/kin_native  [THE interpreter v2.1]
+changes require: interpreter edit + spec edit in the
+same commit + all estate .kin check-clean + kin_props
+GREEN [versioning rule section 7].
+
+0. DESIGN DOCTRINE [analyst 2026-12-27]
+----------------
+kin is the hyper-specific, slow-and-very-correct
+standard. syntax names semantics exactly; every
+construct is auditable. kin can express anything as
+a function -- expressiveness is not the constraint,
+the standard is. fast implementations are permitted
+anywhere but must TERMINATE in the kin standard
+checking them: speed earns its place only under
+standard audit; a fast thing the standard cannot
+check is a proposal, not a capability.
+
+1. PROGRAM SHAPE
+----------------
+file    ::= directive* (fn_def | top_stmt)* EOF
+directive ::= 'use "path.kin";'   [top-of-file only,
+           before any code; comments/blanks may precede]
+fn_def  ::= 'fn' IDENT '(' params? ')' block
+params  ::= param (',' param)* [',' '*' IDENT]? 
+           [default args param '=' expr -- defaults
+           eval in GLOBAL env at call time when arg
+           missing; non-default param may not follow
+           a default; trailing *IDENT collects extra
+           args into a list]
+block   ::= '{' stmt* '}'
+stmt    ::= 'let' IDENT '=' expr ';'
+          | IDENT '=' expr ';'
+          | IDENT ('+'|'-'|'*'|'/'|'%'|'//') '=' expr ';'
+          | IDENT ('[' expr ']')+ ('=' | op '=') expr ';'
+             [index-target assign -- mutates the
+             container in place; dict keys must be
+             strings, list indices int-bounded;
+             no path creation, str immutable]
+          | expr ';'
+          | 'return' expr ';'
+          | 'if' '(' expr ')' block ('elif' '(' expr ')'
+             block)* ('else' block)?
+          | 'for' '(' IDENT 'in' expr ')' block
+          | 'while' '(' expr ',' expr ')' block
+             [bounded loop -- limit MANDATORY,
+             evaluated once; exceeding -> Refusal
+             'while-limit exceeded', never a hang]
+          | 'break' ';' | 'continue' ';'
+top_stmt::= same stmt forms; executes into GLOBAL env
+          at load [see note below]
+expr    ::= orx ['?' expr ':' expr]   [ternary --
+           lazy branches, cond Refusal propagates]
+           assignment is statement-level only; NO
+           nested assignment.
+postfix ::= expr '(' args? ')'        [call]
+          | expr '[' expr ']'         [index]
+          | expr '[' expr? ':' expr? (':' expr?)? ']'
+             [slice -- str/list only; open bounds
+             x[a:] x[:b] x[:] allowed; optional
+             step x[a:b:c] incl x[::-1]]
+          | expr '.' IDENT '(' args? ')' [method-call
+             sugar -> BUILTIN name(obj, args);
+             builtin names ONLY -- user fns stay
+             named-call; unknown method -> Refusal;
+             bare x.name is a parse error]
+          | expr '.'                  [none -- no
+             member access; use get/has on dicts]
+cmp     ::= add (cmprel add)+
+           [COMPARISON CHAINS are real and may MIX
+           operators: 'a < b < c' parses as
+           (a<b) and (b<c); 'a < b in coll' parses as
+           (a<b) and (b in coll) -- python-consistent.
+           every middle operand evaluates ONCE, lazy
+           short-circuit. NOT left-assoc:
+           (3<2)<1 is False, not True.]
+cmprel  ::= '=='|'!='|'<'|'<='|'>'|'>='|'in'|'not' 'in'
+           [ordering ops REFUSE bool/number mixes --
+           false<1 is a Refusal not silent True;
+           ==/!= keep python equality across types.
+           membership: v in coll / v not in coll --
+           dict->keys, str->substring, list->element;
+           range object -> element test]
+escapes ::= \n \t \r \0 \b \f \" \'
+           \\ \uXXXX  [unknown escapes keep
+           the backslash]
+strings ::= '"' ... '"'               [literal --
+           braces are literal text]
+          | 'f"' ... '"'              [f-string --
+           {expr} interpolates, eval'd in current
+           env, Refusal propagates; {{ }} literal
+           braces; expr segments cannot contain
+           unescaped '"' at top level [\" works]
+dicts   ::= '{' (literal-key ':' expr)? ... '}'
+           [literal keys: str | num | true | false
+           | null -- TYPED keys, never coerced;
+           serialization boundaries to_json /
+           core_emit_row / core_append_jsonl REFUSE
+           non-str keys loudly -- JSON has no typed
+           keys. in-memory ops (get/has/index/
+           set/index-assign) accept the full typed
+           domain]
+builtins:: items(d) -> [[k,v],...] pairs; repr(x) ->
+           float-faithful label [repr(0.0)='0.0' where
+           str(0.0)='0']
+and/or return OPERAND values [python semantics --
+was already true since v1.0].
+
+TOP-LEVEL LET [clarified v1.0]: top-level stmts
+execute into the program's global env and ARE
+runtime-legal, but `kin check` lint scope does not
+track top-level bindings -- reads of top-level lets
+inside fns lint as 'undefined'. RULE: constants used
+inside fns belong INSIDE the fn [or in a `use`d lib
+fn]. top-level lets are for program-mode side effects
+only. lint may warn; runtime is truth.
+
+2. VALUES
+---------
+int, float, string, bool, null, list, dict,
+kin-fn. JSON-native.
+
+lists/dicts are PYTHON OBJECTS: push/set/del mutate
+in place; call args ALIAS caller values -- 'pure' is
+procedural not referential. copy before mutating a
+borrowed structure.
+
+non-finite floats are UNREPRESENTABLE: every math
+builtin refuses them; json_parse rejects
+NaN/Infinity literals AND non-finite float literals
+['1e999' overflows to a Refusal, not inf].
+
+range objects: range() returns a LAZY range, not a
+materialized list [for/len/in handle it natively;
+it is empty-testable in boolean context]. args must
+be int-typed [floats/strings refuse].
+
+bool is NOT a number for ordering: 'false < 1' and
+'true <= 1' REFUSE [mixed bool/number ordering].
+int()/num()/float() REFUSE bool input. ==/!= keep
+python cross-type equality.
+
+kin-fn values: a bare fn name in value position
+evaluates to a callable (<kin fn name>). fns may be
+let-bound, passed as args, returned, stored in
+dicts, invoked by name f(x), by alias g(x), by
+call-expression d["cb"](x) / pick(1)(5) / f(x)(y).
+calling a non-callable value -> Refusal
+'not callable'. fn values in to_json render
+"<fn name>". recursion depth cap 2000 -> Refusal
+'recursion-limit'. fn values compare by identity.
+
+3. REFUSAL ALGEBRA [the correctness core]
+------------------------------------------
+Refusal is a VALUE and an exception internally.
+  err(msg)               -> Refusal{reason=msg,code=null}
+  err(code, detail)      -> Refusal{reason="code: detail",
+                            code=code}   [structured v0.1+]
+  is_err(v) reason(v) err_code(v) to_json(v)
+                          [_INSPECT set -- the ONLY calls
+                          allowed to receive a Refusal
+                          arg; every other call PROPAGATES
+                          a Refusal arg instead of
+                          executing -- the sticky gate]
+  STICKY GATE covers EVERY truthiness consumer:
+  'not'/'or'/'if'-cond/'elif'/'while'-cond/'for'-iter/
+  'assert'/ternary-cond ALL propagate a Refusal
+  operand -- no truthiness test may launder a Refusal
+  into a boolean [red-team kill 2026-12-30].
+  expr-stmt ';' propagates Refusal results [no silent
+                          discard since 2026-12-26]
+  builtin fault -> Refusal value, never exception to
+                          organ code
+  Refusal survives to_json as {"error": reason}.
+  internal interpreter Refusals carry code=None;
+  typed codes are opt-in organ-author discipline.
+
+4. MODULES [`use`]
+------------------
+use "path" resolves file-dir-relative then
+cwd-relative, before any other code. imported fns
+merge FLAT into the importer; name collision ->
+load Refusal; circular import -> Refusal; imported
+top-level stmts do NOT execute [fn-only libs].
+NO namespacing [flat merge only -- v1.0 status].
+
+5. BUILTINS [complete census v1.0]
+----------------------------------
+collections : len str num int float floor ceil abs
+  min max sum sort range push pop keys values has
+  get set del join split strip lower upper replace
+  starts ends contains find slice ord chr utf8
+  is_num is_str is_list is_dict is_null is_bool
+  is_err err err_code reason json to_json type
+  assert(cond[,msg]) -> True | Refusal('assert: msg')
+  NOTE get(d,k[,default]) -- 3-arg form returns
+  default on missing key AND on non-dict d.
+text/re    : re_search re_findall re_replace
+bitwise    : xor band bor bnot shl shr
+io/print   : print trace load save ask
+  load(path)->str [raw text, NOT parsed json --
+  json_parse it yourself]; save(path,text)->bytes
+math        : sqrt exp ln log10 pow lgamma gamma
+  is_finite round
+json        : json_parse [rejects NaN/Infinity]
+engines     : core_* named builtins ONLY [generic
+  core_call rejected -- unauditable]. data-only
+  bridge to math_engine; see AGENTS.md.
+  census [49 core_* + items repr -- refreshed
+  2026-12-31 GAP-2; grouped by role]:
+  math engines  : core_sha256
+    [pruned 2026-12-31 R1: sharpe causal_ma
+    causal_std zeta_unfold gini topk_share
+    min_k_share chi2 -- zero measured consumers,
+    removed from BUILTINS+SIGS+HELPER_EDGES]
+  ledger io     : core_emit_row core_append_jsonl
+    core_tail_jsonl core_read_jsonl core_read_text
+    core_tail_tagged core_verdict_counts core_now
+    core_epoch core_mtime core_pinned_version
+    core_ledger_cost core_ledger_fresh core_count_substr
+    core_dedupe_already core_dedupe_record
+    core_dedupe_emit
+  estate scans  : core_scan_named_verdicts
+    core_window_verdicts core_entrypoint_map
+    core_lane_ledgers core_lane_profile
+    core_declared_ledgers core_verdict_vocab
+    core_parse_t core_config_null core_estate_modules
+    core_imports_of core_specimen_reverify
+    core_tautology_scan core_fdr_assert_pat
+    core_learned_io_owners core_kin_check
+    core_cache_shape
+  filesystem    : core_glob core_walk core_listdir
+    core_makedirs core_npz_params
+  subprocess    : core_run
+  table ops     : core_table_load core_table_join
+    core_group_agg core_rolling [GAP-1, engine-room
+    pandas via table_edges; wire tables {cols, rows};
+    non-finite -> null counted visibly]
+  misc          : items repr
+  [core_run(bin,input,timeout,argv?) -- argv added
+  2026-12-26 for self-testing; each builtin is a
+  named inspectable edge, additions are MINOR]
+
+5b. CORE EDGE CONTRACTS [normative -- was changelog]
+----------------------------------
+NON-FINITE MEMBRANE: sum/min/max/sort and every
+math builtin REFUSE non-finite results [collection
+builtins joined the membrane 2026-12-30b]. kin can
+never emit NaN/Inf; an edge that would produce one
+refuses instead.
+
+OPERATOR MEMBRANE: '+' concats ONLY str+str / list+
+list -- mixed operands refuse, never silently
+stringify. min/max accept EITHER varargs or one
+list/tuple arg. while(cond,limit) limit must be
+int-typed.
+
+IO-TRAVERSAL GUARD [security contract]: EVERY path-
+or-pattern-taking edge refuses absolute paths and
+'..' segments [~30 edges incl load/save/glob/walk/
+makedirs/read_*/tail_*/emit_row/append_jsonl/
+ledger_cost/count_substr/ledger_fresh/window_
+verdicts/listdir/npz_params/run/kin_check/
+specimen_reverify/mtime/table_load]. relative
+in-cwd paths incl subdirs and glob metachars in
+non-traversal segments pass unchanged. kin organs
+are local-trust, but finding/ledger-derived strings
+must not reach outside cwd.
+
+TYPED-KEY EMIT BOUNDARY: dict literal keys are typed
+[str/num/bool/null]; serialization boundaries
+[to_json/core_emit_row/core_append_jsonl] REFUSE
+non-str keys loudly -- JSON has no typed keys.
+in-memory ops accept the full typed domain.
+
+ROW-TAGGING EDGES: core_read_jsonl / core_tail_tagged
+dict rows carry _ln = 1-based absolute file line
+[enumerate parity]; non-dict rows skipped;
+FileNotFound -> empty read / Refusal per edge.
+core_verdict_counts -> {counts,total,malformed}
+with str(r.get('verdict','NO-VERDICT')) keys --
+engine-side histogram, NO row retention.
+core_walk rows are [path,size,mtime_epoch] triples.
+
+DEDUPE NAMESPACE: core_dedupe_* hash .kin source
+under *_kin namespace via explicit key+code_path --
+never shares code-hash basis with python organs.
+
+ENGINE-ROOM RULE: heavy compute stays engine-side
+[numpy lstsq/corrcoef/span batteries, pandas table
+math, .npz probes]; kin owns verdict ladders, row
+contracts, and emit. pred vectors and verdicts are
+stripped engine-side where the edge contract says so.
+
+PORT NOTES [for the native engine -- recorded
+here so the port contract carries them]:
+- RNG: any future stochastic edge gets its own
+  native RNG; outputs diverge numerically from
+  python's streams on identical seeds -- NOT a bug,
+  different valid samples. corpus expectations for
+  stochastic edges must be distribution-level
+  [tolerance bands/moments], never exact-match.
+- FLOAT ORDER: numpy pairwise-reduction vs native
+  sequential summation diverges ~1e-12 class.
+  NUMREPR absorbs most; any edge contract needing
+  exact-equality gets an explicit approximate
+  annotation at ratification.
+- NON-FINITE: a native port carries f64::NAN as a
+  plain value unless the finite guards are ported
+  FIRST -- they are load-bearing, not cosmetic.
+
+GET() TRAP [documented gotcha]: get() is dict-only --
+list indexing is v[i]; get(list,i) returns null
+silently. set-intersection needs the LARGER set as
+first arg or it self-intersects.
+
+
+5c. EDGE SIGNATURES [normative -- extracted
+    from @B registry 2026-12-31; signatures are the
+    port contract, defaults shown]
+  math engines [PRUNED 2026-12-31 -- analyst
+    ruling R1=A: the 8 dormant-tagged edges
+    removed from the kin surface entirely;
+    engine-room impls remain in mathcore.py
+    [mc.*/sc.*] for direct python callers.
+    re-add = spec row + thin @B wrapper]:
+    core_sha256(text)
+  ledger io:
+    core_emit_row(path, row)
+    core_append_jsonl(path, obj)
+    core_tail_jsonl(path, n)
+    core_read_jsonl(path)
+    core_read_text(path)
+    core_tail_tagged(path, n)
+    core_verdict_counts(path)
+    core_now()
+    core_epoch(x)
+    core_mtime(path)
+    core_pinned_version()
+    core_ledger_cost(path, tail_n, sample_n)
+    core_ledger_fresh(path, max_age_h=96.0)
+    core_count_substr(path, needle)
+    core_dedupe_already(key, code_path, inputs)
+    core_dedupe_record(key, code_path, inputs)
+    core_dedupe_emit(key, ledger, row, note, code_path)
+  estate scans:
+    core_scan_named_verdicts()
+    core_window_verdicts(path, cutoff)
+    core_entrypoint_map(lanes)   [->5e]
+    core_lane_ledgers(lanes)      [->5e]
+    core_lane_profile(lane)       [->5e]
+    core_declared_ledgers(mods)   [->5e]
+    core_verdict_vocab()
+    core_parse_t(v)
+    core_config_null(reader_targets, led_list, reps)
+    core_estate_modules()         [->5e]
+    core_imports_of(mod)          [->5e: was src]
+    core_specimen_reverify(path) [->5f T3]
+    core_tautology_scan() [->5f T2 published]
+    core_fdr_assert_pat()
+    core_learned_io_owners()
+    core_kin_check(path)
+    core_cache_shape(writer)      [->5e]
+  filesystem:
+    core_glob(pattern)
+    core_walk(path)
+    core_listdir(path)
+    core_makedirs(path)
+    core_npz_params(path) [->5f T3]
+  subprocess:
+    core_run(binpath, input_text='', timeout=30, argv=None)
+  table ops:
+    core_table_load(path, max_rows=100000) [->5f]
+    core_table_join(ta, tb, keys, how='inner') [->5f]
+    core_group_agg(table, keys, aggs) [->5f]
+    core_rolling(table, col, w, op='mean') [->5f]
+
+  EDGE NOTES [normative details that signatures
+  cannot carry]:
+  - core_pinned_version() -> 'mc-<sha256(mathcore.py)
+    [:12]>' -- identical formula to ledger._core_version
+  - core_table_load -> {cols,rows,n,truncated,
+    nullified,malformed}; non-finite cells -> null,
+    conversion counted in nullified [never
+    laundered]; jsonl malformed lines counted in
+    malformed [visible, never silently skipped]
+  - core_table_join(ta,tb,keys,how) -> wire table;
+    how in inner|left|outer
+  - core_group_agg(table,keys,{col:op}) op in mean|
+    sum|count|min|max|std|median -> keys +
+    '<col>_<op>' output cols
+  - core_rolling(table,col,w,op) -> {values,col,w,op}
+    aligned to input rows, null warmup, causal
+  - core_run(binpath,input_text,timeout,argv?) ->
+    {rc,out,err} [err = stderr tail 500 chars];
+    list-form argv, no shell; timeout -> Refusal
+  - every path/pattern edge: IO-TRAVERSAL guard
+    [section 5b] applies
+
+
+5d. EDGE RETURN SHAPES [normative -- verified against
+    live interpreter 2026-12-31; 'null' = kin null,
+    Refusal paths noted where load-bearing]
+----------------------------------
+math engines [8 pruned rows removed 2026-12-31
+  R1 -- see signatures block]:
+  core_sha256 -> str hex
+ledger io:
+  core_tail_jsonl -> {rows,malformed,returned}
+  core_read_jsonl -> {rows,malformed,returned}
+    [rows = ALL dict rows, _ln tagged]
+  core_tail_tagged -> {rows,malformed,returned,
+    total_lines} [rows _ln-tagged, bounded]
+  core_verdict_counts -> {counts{verdict:n},total,
+    malformed}; engine fast-path may return cached
+    row shape {counts,total,malformed} identical
+  core_now -> num epoch
+  core_epoch -> num epoch|0.0 fallback
+  core_mtime -> num epoch|0.0 missing
+  core_pinned_version -> str 'mc-<sha12>'|'mc-unknown'
+  core_ledger_cost -> {bytes,rows,tail_bytes,parse_ms}
+  core_ledger_fresh -> bool
+  core_count_substr -> int
+  core_emit_row/core_append_jsonl/core_makedirs
+    -> True | Refusal
+  core_dedupe_already -> bool
+  core_dedupe_record -> True
+  core_dedupe_emit -> 'emitted'|'heartbeat'
+estate scans:
+  core_scan_named_verdicts -> {name:[[reg,verdict]]}
+  core_window_verdicts -> {hist,rows,saw_t,
+    xport_fail,window_lines,tail200}
+  core_entrypoint_map -> [superseded by 5e]
+  core_lane_ledgers -> [superseded by 5e]
+  core_lane_profile -> [superseded by 5e]
+  core_declared_ledgers -> [superseded by 5e]
+  core_verdict_vocab -> {correction:[...],
+    deviation:[...]}
+  core_parse_t -> num epoch [ledger.parse_t rules]
+  core_config_null -> {zero_in,max_in} raw rewire
+    values
+  core_estate_modules -> [superseded by 5e]
+  core_imports_of -> [superseded by 5e]
+  core_specimen_reverify -> {lyapunov:num}|None
+  core_tautology_scan -> {data:{ds:{laws,
+    redundancy,increments}},age_s,stale}
+    [5f T2 published wrapper]
+  core_fdr_assert_pat -> str pattern
+  core_learned_io_owners -> list[str] sorted
+  core_kin_check -> {fns,problems,warnings,ok}
+  core_cache_shape -> [superseded by 5e]
+filesystem:
+  core_glob -> list[str] sorted
+  core_walk -> list[[relpath,size,mtime_epoch]]
+    sorted | [] missing
+  core_listdir -> list[str] sorted
+  core_npz_params -> {key:[floats]}|{}
+subprocess:
+  core_run -> {rc,out,err[stderr tail 500]}
+table ops:
+  core_table_load -> {cols,rows,n,truncated,
+    nullified,malformed}
+  core_table_join -> wire table {cols,rows,n,
+    nullified}
+  core_group_agg -> wire table {cols,rows,n,
+    nullified} cols = keys + '<col>_<op>'
+  core_rolling -> {values,col,w,op} values aligned
+    to input rows, null warmup
+
+5e. PUBLISHED DECLARATIONS [data-context edges --
+    analyst-ratified 2026-12-31; KIN FULL-EFFORT
+    ENDSTATE clause 3]
+----------------------------------
+PRINCIPLE: python-AST analysis is ENGINE-ROOM
+PRODUCER work, not organ-call work. the engine
+publishes estate_declarations.json on doctor-
+patrol cadence [~15min]; data-context edges become
+pure data reads natively -- zero AST in kin.
+
+PUBLISH ARTIFACT: estate_declarations.json
+  {"generated_t": epoch, "producer": str,
+   "modules": {"<stem>": {"imports": [str],
+     "ledgers": [str], "entrypoint": bool,
+     "cache_shape": {...}}},        [every root *.py]
+   "lanes": {"<lane>": {"ledger": str,
+     "profile": {...}|null}},       [approved lanes]
+   "estate": {census payload}      [core_estate_modules]
+  producer = estate_declare.py --
+  thin batch caller over existing
+  python machinery [kin_lang.BUILTINS ->
+   lane_registry, overlap_census,
+   playbook_stucklane, ast census] --
+  LAST python surface to reach the
+  native ratchet. publish
+  failure/corrupt -> edges Refuse,
+  never silent-stale.
+
+STALENESS CONTRACT [ratified Q2-C]: every
+declaration-backed edge returns
+  {"data": <edge payload>, "age_s": num,
+   "stale": bool}
+  stale = age_s > 1800 [2x publish cadence].
+  organs OWN the judgment -- stale is legible,
+  never refused for age alone.
+
+EDGES [signature/return changes vs 5c/5d]:
+  core_declared_ledgers(mods) ->
+    {mod: {"data":[ledgers],"age_s":n,"stale":b}}
+  core_lane_ledgers(lanes) ->
+    {lane: {"data":ledger,"age_s":n,"stale":b}}
+  core_lane_profile(lane) ->
+    {"data":prof,"age_s":n,"stale":b}
+  core_cache_shape(writer) ->
+    {"data":evidence,"age_s":n,"stale":b}
+  core_entrypoint_map(lanes) ->
+    {lane: {"data":bool,"age_s":n,"stale":b}}
+  core_estate_modules() ->
+    {"data":census,"age_s":n,"stale":b}
+  core_imports_of(mod) ->          [Q3-B: was
+    src:text -> SIGNATURE CHANGE]
+    {"data":[imports],"age_s":n,"stale":b}
+    arg = module name; trailing '.py' stripped
+    tolerant. covers every estate-root .py by
+    stem [publisher indexes all]. consumers
+    [dark_scan_kin] map resolved file -> stem.
+
+UNCHANGED: core_kin_check stays demand-ratchet
+  [kin-AST not python-AST; native _lint port
+   -> LANDED 2026-12-31q, HELPER_EDGES 10->9].
+  python edges remain live-AST oracle during
+  transition; parity pinned by fixture diff --
+  divergence bounded by publish cadence only.
+
+5f. NUMERIC/TABLE TIER [analyst-ratified
+    2026-12-31 -- rulings: T1 native port now,
+    tautology shim-until-endstate, T3 kernels
+    port-now]
+----------------------------------
+SCOPE SPLIT -- three classes, three routes:
+  T1 wire-table compute -> NATIVE PORT [this
+    section pins the contract]
+  T2 core_tautology_scan() -> PUBLISHED-DATA
+    READ [analyst ruling 2026-12-31 "2 do" --
+    the R2-B endstate option executed EARLY]:
+    numpy lstsq/corrcoef battery never ports;
+    tautology_publish.py runs
+    tautology_screen.scan_all() ~hourly ->
+    tautology_scan.json {generated_t, sla_s,
+    scan} at engine root; edge returns the 5e
+    wrapper {data,age_s,stale} with
+    stale = age_s > sla_s [doc field].
+  T3 core_npz_params / core_specimen_reverify
+    -> NATIVE KERNEL PORT [ratified port-now;
+    separate spec pass when kernels land --
+    zip+npy container parse and cubic2d/QR
+    dynamics are their own contract surface]
+
+T1 WIRE TABLE [normative shape -- both impls
+MUST agree]:
+  table = {"cols": [str...], "rows": [[v]...],
+           "n": int, "nullified": int,
+           ["truncated": bool, "malformed": int]
+           -- load-produced extras ONLY}
+  - rows positional, aligned to cols, ordered
+  - cell domain: num | str | bool | null ONLY;
+    non-finite floats are IMPOSSIBLE in a wire
+    table [laundering rule below]
+  - "nullified" = count of cells converted to
+    null by non-finite/NaN normalization --
+    silent laundering is a spec violation
+
+T1 EDGES [5c/5d rows -> here]:
+  core_table_load(path, max_rows=100000) ->
+    table | Refusal
+    .jsonl: per-line json parse; malformed
+    lines counted in "malformed", never
+    silent; columns = first-seen key order,
+    later keys appended; stop at max_rows
+    recs; "truncated" = n >= max_rows.
+    .csv: header row; pandas-dtype inference
+    [int->num, float->num, bool->bool,
+    else->str; mixed col -> str]; quoting
+    per RFC4180; missing trailing cells ->
+    null; ragged-extra cells -> str-join is
+    FORBIDDEN [spec: refuse loudly].
+    non-finite -> null counted in nullified.
+  core_table_join(ta, tb, keys, how) ->
+    table | Refusal
+    keys str-or-list; must exist in BOTH;
+    how in inner|left|outer else Refusal.
+    key cells null NEVER match [pandas
+    parity]. output cols = ta.cols then
+    tb.cols-minus-keys-minus-dupes; colliding
+    non-key cols get "_r" suffix on the RIGHT
+    table's copy. many-to-many cartesian per
+    key group. row order: left-major then
+    right order within group.
+  core_table_group_agg(table, keys, aggs) ->
+    table | Refusal
+    keys str-or-list, must exist; aggs
+    {col: op}; op in mean|sum|count|min|max|
+    std|median else Refusal. group keys with
+    null cells are DROPPED [pandas groupby
+    parity]. groups sorted by key tuple.
+    output cols = keys then '<col>_<op>' per
+    agg in aggs order. numeric ops on non-
+    numeric cells: coerce num-or-null
+    [non-numeric -> null, counted downstream];
+    count = non-null cells; std = SAMPLE
+    std [ddof=1]; median = middle value
+    [even n -> mean of two middles].
+  core_table_rolling(table, col, w, op) ->
+    {"values":[v...],"col":str,"w":int,
+     "op":str} | Refusal
+    op in mean|sum|std|min|max else Refusal;
+    w>=1 else Refusal; col must exist.
+    causal window: values[i] = agg over
+    rows[max(0,i-w+1)..i]; null until window
+    full [min_periods=w -> first w-1 are
+    null]; std ddof=1; non-numeric cells ->
+    null inside window; window containing
+    ANY null -> result null [pandas
+    min_periods semantics: nulls count toward
+    w but poison the agg -> null].
+
+PARITY DOCTRINE [ratified 2026-01-01 --
+supersedes ad-hoc diff chasing]:
+  - VERDICT/SHAPE parity is the bar: organ
+    outputs, ledger rows, edge return shapes,
+    is_err/refuse-vs-value outcomes MUST be
+    identical native vs oracle.
+  - DATA edges [decl_*, table_*, npz_params,
+    specimen_reverify]: byte-exact values.
+  - ERROR TEXT parity ONLY where an organ
+    branches on reason()/error-string content;
+    all other refusal-message divergence is
+    filed as known-divergence, never chased.
+  - The python oracle stays alive until
+    HELPER_EDGES empties; it is the executable
+    spec while KIN_SPEC remains descriptive.
+    Endstate verification = spec + fixture
+    corpus + organ verdicts, oracle retires.
+
+T1 PARITY BOUNDARY [honest]:
+  pandas is the python oracle during
+  transition; where pandas behavior is
+  underspecified [dtype corner cases, exotic
+  CSV quoting, duplicate column names in
+  input tables] the NATIVE impl follows THIS
+  section literally and divergence is filed,
+  not silently matched. fixture diff pins
+  the common corpus.
+
+HELPER_EDGES after T1: 16 -> 12
+  [table_load, table_join, group_agg,
+   rolling leave; tautology_scan,
+   specimen_reverify, npz_params stay;
+   causal_*, chi2, gini, min_k_share,
+   sharpe, topk_share, zeta_unfold,
+   kin_check stay].
+
+T3 KERNEL PORTS [normative contracts --
+both impls MUST agree]:
+
+  core_npz_params(path) -> table | Refusal
+    .npz = zip archive; methods STORED and
+    DEFLATE supported [NpzFile parity --
+    corpus measured 600/600 stored, deflate
+    path exists for parity not demand].
+    Other methods -> Refusal. Non-zip file
+    -> Refusal "File is not a zip file".
+    Member keys = NpzFile.files parity:
+    namelist order, trailing '.npy' stripped
+    from keys. Non-.npy member -> Refusal
+    "'bytes' object has no attribute
+    'size'" [oracle returns raw bytes for
+    non-.npy members -> AttributeError].
+    Each .npy member parsed per contract
+    below; unparseable member -> Refusal.
+    Output cell domain: for each member,
+    flat C-order f64 list when size <= 64
+    [python a.flat parity]; size > 64 ->
+    the STRING "oversize". Non-finite member
+    values stay as-is [params are
+    coefficients, not wire-table cells].
+
+  .npy member format [normative]:
+    magic \x93NUMPY, major.minor, header
+    dict-literal {descr, fortran_order,
+    shape}. descr endian+type: '<'|'>'|'|'
+    f4 f8 i1 i2 i4 i8 u1 u2 u4 u8 b1 supported;
+    unknown descr -> Refusal. fortran_order
+    True -> element read at F-order offset
+    [C-order logical index maps to
+    transposed storage]. shape any-rank ->
+    flat C-order enumeration. truncated
+    data -> Refusal.
+
+  core_specimen_reverify(path) ->
+    {"lyapunov": num} | null | Refusal
+    path = .npy file [NOT .npz], 1-D,
+    exactly 20 finite elements [cubic2d
+    genome: 10 coeffs x 2 dims]; else null
+    [len!=20 path parity].
+    Dynamics [specimen_probe.cubic2d /
+    specimen_invariants / orbit /
+    lyapunov2d verbatim]:
+      basis = [1,x,y,x2,xy,y2,x3,x2y,xy2,y3]
+      f(xy) = [a.basis, b.basis]
+      orbit: x0=[0.1,0.2]; 500 transient
+      iters; then 6000 recorded iters.
+      ANY iter: non-finite OR max|xy|>1e6
+      -> orbit fails -> result null.
+      admission: std(orbit x-coords,
+      population ddof=0) < 1e-12 -> null
+      [require_series parity].
+      lyapunov: fresh x0, 500 transient,
+      eps=1e-8, perturbed orbit
+      xy2=x0+[eps,0]; 4000 iters:
+      d=xy2n-xy, dist=|d|; dist<1e-300 or
+      non-finite -> lyapunov=NaN;
+      tot+=ln(dist/eps); xy2=xy+d*(eps/dist);
+      result=tot/4000.
+      boxdim is COMPUTED-BUT-DISCARDED by
+      the oracle [specimen_invariants
+      returns it; _cspec reads only
+      lyapunov] -> native MUST skip it
+      [same output, less work].
+    Non-finite lyapunov -> {"lyapunov": NaN}
+    passes through as-is [parity boundary:
+    serialization of non-finite floats is
+    impl-defined, filed if it bites].
+
+HELPER_EDGES after T3+T2: 10 -> 0 [EMPTIED
+  2026-12-31: tautology_scan left via 5f-T2
+  published-data read; kin_engine_helper.py
+  DELETED -- the dependent-engine shim layer
+  is dead. helper_call remains in native as
+  unreachable scaffolding for list-refill.]
+
+6. ENTRIES
+----------
+fn kernel(text)  -> organ ABI [lang_ab contract]
+fn main(args)    -> CLI program mode
+`kin run f.kin [args]` | `kin abi f.kin < in` |
+`kin check f.kin` | `kin bench f.kin casedir`
+
+CLI: kin/kin run|abi|check|bench. `kin check` is
+the static gate: problems = errors [undefined
+call/var, parse]; warnings = soft flags
+[fallible-call uninspected, discarded results,
+ask()-organ determinism scope]. warnings do not
+fail the check.
+
+7. VERSIONING RULE
+------------------
+semver-ish: MAJOR = value model / Refusal algebra /
+ABI breaks; MINOR = new builtins, new stmt forms,
+use-semantics extensions, new core_* edges;
+PATCH = interpreter bug fixes with identical
+observable behavior.
+any MINOR+ change must keep all estate .kin files
+check-clean + kin_props GREEN [verified live:
+first-class fns + 3 yield_monitor builtins landed
+under this rule 2026-12-26].
+
+8. LINT CONTRACT [what `kin check` guarantees]
+----------------------------------------------
+problems (exit 1): parse failure; call/var read of
+undefined name within fn scope; arity mismatches
+statically visible.
+warnings (exit 0): fallible builtin result never
+inspected via is_err/reason [refusal-laundering
+shape]; call result discarded as expr-stmt where
+the fn is not in DISCARD_OK [print trace push pop
+set del assert]; any fn calling ask() [determinism scope
+limited to ask-free organs].
+
+CHANGELOG [PROVENANCE ONLY -- all semantics
+consolidated into sections 0-8 in v2.0; retained for
+history, not normative]
+---------
+v1.0 2026-12-26 ratified: use directive, first-class
+  fns, callv grammar, core_* census, get 3-arg, lint
+  contract, top-level-let rule.
+MINOR 2026-12-27: compound assign [IDENT op= expr],
+  slice syntax x[a:b], assert builtin. verified:
+  estate .kin check-clean + kin_props 10/10 GREEN.
+MINOR 2026-12-27b: core_walk [recursive file+size
+  census], core_makedirs, core_append_jsonl [raw
+  JSONL append, no schema gate -- pre-gate ledger
+  contracts]. verified via tool_census + plan_forge
+  shadow ports.
+MINOR 2026-12-27c: core_dedupe_already/record/emit
+  [pattern-16 dedupe + heartbeat over shared
+  .dedupe_state.json; explicit key + code_path so
+  kin organs hash .kin source under *_kin
+  namespace -- never shares code-hash basis with
+  python]. verified via estate_mind_kin paired
+  shadow, mind blocks field-identical.
+MINOR 2026-12-27d: core_ledger_cost(path,
+  tail_n, sample_n) -> {bytes, rows, tail_bytes,
+  parse_ms} -- raw per-ledger consumer-cost
+  facts; thresholds stay kin-side. verified via
+  scan_cost_kin shadow, top_tail identical.
+MINOR 2026-12-27e: core_pinned_version() ->
+  'mc-<sha256(mathcore.py)[:12]>' -- identical
+  formula to ledger._core_version. verified
+  via provenance_dag_kin shadow, pinned stamp
+  + all census fields MATCH.
+MINOR 2026-12-27f: core_count_substr(path,
+  needle) -> literal occurrence count;
+  core_ledger_fresh(path,max_age_h=96) -> bool
+  mtime gate identical to lane_registry.
+  ledger_fresh. verified via goal_deck_kin
+  shadow, all 6 goal fields MATCH.
+MINOR 2026-12-27g: index-target assign
+  x[i][j] = e / op= e; membership infix
+  v in coll / v not in coll; ternary
+  c ? a : b; elif; slice step x[a:b:c];
+  escapes \uXXXX \r \0 \b \f; items(d)
+  pairs; repr() float-faithful labels.
+  and/or already returned operand values.
+  verified: all estate .kin check-clean +
+  kin_props 10/10 GREEN + feature probe.
+MINOR 2026-12-27h: while(cond,limit){} bounded
+  loop [mandatory limit, exceeding -> Refusal];
+  default args fn f(a,b=expr) + variadic
+  fn f(a,*rest); dict typed literal keys
+  [str/num/bool/null] with strict emit
+  boundary [to_json/emit_row/append_jsonl refuse
+  non-str keys]; method-call sugar x.name(args)
+  -> builtin only; f"..." string interpolation
+  [opt-in prefix -- plain "..." stays literal,
+  zero breakage]. verified: all estate .kin
+  check-clean + kin_props 10/10 GREEN +
+  feature probe.
+MINOR 2026-12-27i: core_walk rows gain f[2]
+  mtime_epoch [additive -- f[0]/f[1] unchanged];
+  core_imports_of(src) -> sorted top-level
+  python module names via ast.parse
+  [unparseable -> []]. verified via
+  dark_scan_kin shadow, census parity exact
+  modulo [:40] display cap + self-referential
+  kin ledger.
+MINOR 2026-12-27j: core_lane_profile(lane)
+  -> AST lane profile {ledgers, reads,
+  kernel_calls, inputs, defs, imports} as
+  sorted lists [delegates to
+  overlap_census.lane_profile verbatim;
+  sets->lists, None->null, parse-fail ->
+  {'unmapped': reason}]. verified via
+  overlap_census_kin shadow, pair_counts +
+  candidates identical over 10k+ pairs.
+MINOR 2026-12-27k: core_learned_io_owners()
+  -> sorted list of learned_io.OWNERS keys
+  [state filenames under single-writer
+  contract]; learned_io absent -> Refusal.
+  estate-coupled edge, same posture as
+  core_lane_profile. verified via
+  state_audit_kin shadow.
+MINOR 2026-12-27l: core_specimen_reverify(path)
+  -> {'lyapunov': v} | None; numpy .npy load +
+  specimen_probe cubic2d/invariants stay
+  engine-room, kin owns divergence judgment.
+  wrong shape/uncomputable/probe failure ->
+  None [py audit's silent-skip parity].
+  verified via antipattern_audit_kin shadow.
+MINOR 2026-12-27m: core_tautology_scan()
+  -> {ds: {laws, redundancy, increments}};
+  delegates to tautology_screen.scan_all()
+MINOR 2026-12-27n: IO-TRAVERSAL GUARD [edge_probe
+  ESCAPE-READ specimen]. every path/pattern-taking
+  edge [load save core_glob core_walk core_makedirs
+  core_read_jsonl core_read_text core_tail_jsonl
+  core_tail_tagged core_verdict_counts core_emit_row
+  core_append_jsonl core_ledger_cost core_count_substr
+  core_ledger_fresh core_window_verdicts core_listdir
+  core_npz_params core_run core_kin_check
+  core_specimen_reverify core_mtime] now refuses
+  absolute paths and '..' segments via _path_ok.
+  relative in-cwd paths incl. subdirs and glob
+  metachars in NON-traversal segments unchanged.
+  contract: kin organs are local-trust, but
+  finding/ledger-derived strings must not reach
+  outside cwd. verified: '../x'+'/abs' refuse,
+  'staging/*/*/kin/impl.kin'+'*.jsonl' pass,
+  all organs check-clean, edge_probe canary
+  ESCAPE-READ -> OK.
+  VERBATIM [lstsq/corrcoef/span battery on
+  up-to-100k-row panels stays numpy engine-room;
+  pred vectors + verdicts stripped engine-side].
+  kin owns verdict ladder, row contract, emit.
+  verified via tautology_screen_kin shadow:
+  same-window parity PERFECT [45/45 laws
+  verdict+fields identical, aux multiset equal].
+  GOTCHA filed: get() is dict-only -- list
+  indexing is v[i]; get(list, i) returns null
+  silently [tautology_screen_kin first run:
+  all-EMPIRICAL verdicts + law=None aux rows].
+MINOR 2026-12-27n: estate_graph edges
+  core_declared_ledgers(mods)->{mod:[leds]}
+  batch lane_registry.declared_ledgers;
+  core_fdr_assert_pat()->ASSERT_RE pattern
+  [(?i)-prefixed when flag set];
+  core_verdict_vocab()->{correction,deviation};
+  core_parse_t(v)->ledger.parse_t;
+  core_config_null(rt,leds,reps)->{zero_in,
+  max_in} raw rewire values [seed 20261221];
+  core_mtime(path)->epoch|0.0. verified via
+  estate_graph_kin shadow: census counts
+  identical modulo live-ledger churn.
+  GOTCHA filed: set-intersection needs
+  aset=LARGER set -- aset=small + iterate
+  small is self-intersection [ov=1.0
+  everywhere; caught by py-vs-kin flag
+  diff].
+MINOR 2026-12-27o: core_read_jsonl +
+core_read_text [verdict_noticer split port].
+core_read_jsonl(path)->{rows,malformed,
+returned}: FULL-file tolerant jsonl read;
+dict rows carry _ln=1-based file line
+[py scan() enumerate parity]; non-dict
+rows skipped; FileNotFound -> empty.
+core_read_text(path)->str raw; missing ->
+Refusal. core_verdict_counts(path)->
+{counts,total,malformed}: engine-side
+verdict histogram, NO row retention
+[str(r.get('verdict','NO-VERDICT')) keys].
+core_tail_tagged(path,n)->{rows,malformed,
+returned,total_lines}: last-n-lines tolerant
+parse, dict rows carry _ln=absolute file
+line [bounded backward read + streamed
+line count]. THE SCAN-CLASS EDGE SET:
+verdict prior without materializing rows +
+bounded tagged window = organs that would
+OOM on full-history reads. sl_rows_of stays
+for mode-variant loads.
+PATCH 2026-12-30 [red-team kills, spec-conformance]:
+ Refusal sticky gate extended to ALL truthiness
+ consumers -- 'not'/'or'/'if'-cond now propagate a
+ Refusal operand instead of laundering it through
+ _truthy [and/tern/while/for/assert already did].
+ 'a < b < c' is now a real chain node 'cmpchain'
+ [(a<b) and (b<c), middle operand evals once,
+ lazy short-circuit] -- left-assoc had made
+ (3<2)<1 answer True. json_parse gains parse_float
+ finite guard: '1e999' overflow can no longer smuggle
+ inf past parse_constant; sum() refuses non-finite
+ results. min/max accept EITHER varargs or one
+ list/tuple arg [bare-list form returned the list
+ itself]. '+' concats ONLY str+str / list+list --
+ mixed operands now refuse via _num instead of
+ silently stringifying. verified: red probe 20/20,
+ edge probe 13/13, kin check 39/39 organs clean,
+ shadow_parity 2 GREEN pairs field-identical.
+PATCH 2026-12-30b [red-team kill-C completion]:
+ min/max/sort join sum under _finval() -- every
+ collection builtin now refuses non-finite results,
+ matching the operator membrane's _fin. min/max also
+ accept a single list/tuple arg [varargs preserved].
+PATCH 2026-12-30c [red-team r3 footguns]:
+ ordering comparisons refuse bool/number mixes
+ [false<1 no longer silently True]; ==/!= keep
+ python equality. int()/num()/float() refuse bool
+ input. while(cond,limit) requires int-typed
+ limit [float truncation + string parsing killed].
+ range() returns LAZY range objects [for/len/in
+ already handled them; materialized lists were pure
+ waste -- kin_mutlib range(100000) was allocating
+ 100k elems per call] and requires int args.
+ _truthy knows range emptiness. verified: r3 probe
+ 14/14, redteam+edge2 still green, kin check 39/39,
+ shadow_parity identical.
+PATCH 2026-12-31 [GAP-2 census refresh]: section 5
+ core_* census rewritten to all 49 @B-registered
+ builtins, grouped by role [math engines / ledger io /
+ estate scans / filesystem / subprocess] + items repr.
+ prior census listed 32 implemented edges + core_call
+ rejected -- 17 live edges were undocumented
+ [read_jsonl read_text verdict_counts
+ tail_tagged epoch mtime parse_t config_null
+ declared_ledgers verdict_vocab estate_modules
+ imports_of specimen_reverify tautology_scan
+ fdr_assert_pat learned_io_owners kin_check
+ cache_shape]. census-only change, zero semantic
+ delta; verified against @B registry grep, organs
+ usage census shows no undocumented calls.
+MINOR 2026-12-31p: core_table_load(path,max_rows)->
+ {cols,rows,n,truncated,nullified} [csv|jsonl, bounded];
+ core_table_join(ta,tb,keys,how) [inner|left|outer];
+ core_group_agg(table,keys,{col:op}) [mean sum count
+ min max std median]; core_rolling(table,col,w,op)
+ [null warmup]. GAP-1 table/panel ops: pandas compute
+ engine-room [table_edges.py], kin owns contract.
+ non-finite cells -> null with conversion counted
+ [never laundered]. IO-TRAVERSAL guard applies to
+ table_load path. verified: 4/4 edges green through
+ kin surface [load/join/group/rolling hand-checked],
+ red-first missing-key + bad-op refusals confirmed.
+PATCH 2026-12-31b [stupid-test kills]:
+ break/continue outside a loop INSIDE a fn body
+ escaped as raw _Break/_Continue exceptions to the
+ caller -- _invoke_user caught only _Return/
+ RecursionError. now Refusal 'break outside loop' /
+ 'continue outside loop' [run_top parity]. found-
+ but-not-callable values reported 'undefined fn'
+ -- env lookup could not distinguish missing from
+ non-callable; now 'not callable: name' per spec
+ section 2 [null-bound names included]. spec cmp
+ grammar corrected: mixed operator chains
+ [a < b in coll] are legal python-consistent
+ cmpchain, v2.0 draft had wrongly narrowed to
+ pure-cmpop-or-pure-membership. table_edges
+ hardened: jsonl malformed lines counted not
+ skipped; group_agg/rolling coerce object-dtype
+ columns [non-numeric -> NaN -> nullified-visible];
+ named-agg rewrite kills agg-on-key-col
+ reset_index collision. verified: break/continue/
+ not-callable/undefined/null-call probes, table
+ stupid battery, organs sweep clean, kin_props
+ 11/11 GREEN, parity clean.
+
+MINOR 2026-12-31q: core_kin_check NATIVE PORT
+  [demand-ratchet fired: 41 measured spawns,
+   kin_mutagen mutant loop]. native _lint walk
+   over kin AST mirrors python _lint: problems =
+   undefined call/var + dynamic-fn-call + unknown
+   method + uninspected-fallible; warnings =
+   discarded-call-result + ask(). returns counts
+   only {fns,problems,warnings,ok} -- never
+   problem text [parity by construction].
+   python quirk preserved: local-local duplicate
+   fn names ALLOWED [load_program `have` snapshots
+   imported names only; Eval dict last-wins] --
+   native load_program fixed to match [was
+   refusing, stricter-than-oracle divergence].
+   Refusal-passthrough semantics matched: parse/
+   lex/use errors surface unprefixed; io errors
+   differ in text only [filed]. verified:
+   43 real .kin + 51 mutbattery mutants + 19
+   adversarial fixtures verdict-identical;
+   residual diffs = lex/parse/io error TEXT only
+   [no organ branches on reason(); filed].
+   HELPER_EDGES 10 -> 9 [kin_check leaves;
+   tautology_scan shim-by-ruling; causal_*,
+   chi2, gini, min_k_share, sharpe, topk_share,
+   zeta_unfold stay -- all dormant-tagged 5c].
+
+MINOR 2026-12-31r: K4 RULED [analyst 2026-12-31]
+  -- B+D. NUMREPR CLOSED normatively:
+  str(float)/repr(float) contract pinned:
+    str(v): v==int(v) [any magnitude, exact
+      decimal via {:.0}-equivalent] -> int
+      digits no '.0'; else CPython shortest
+      repr -- fixed notation iff
+      -4 < decpt <= 16 else d[.ddd]e±XX
+      [exp sign + >=2 digits]; -0.0 -> '0';
+      nan/inf -> 'nan'/'inf'/'-inf'.
+    repr(v): integral & abs<1e15 -> 'N.0';
+      else str(v) semantics.
+    to_json was already exact [to_py rule:
+      integral float abs<1e15 -> int].
+  native bug fixed: str_val/repr_val used
+  `as i64` [saturates -> '9223372036854775807'
+  for 1e20] + Rust {} [no exponent -> '0.0000001'
+  for 1e-7]. verified: 331 float literals
+  byte-identical str/repr/to_json.
+  K4-D: parity_corpus/ frozen [PARITY_CORPUS.txt
+  manifest] -- verification assets outlive the
+  oracle; spec + corpus = executable contract.
+  residual negotiated-parity = error TEXT only
+  [KILL-N20 class], verdict/shape is the bar.
+
+MINOR 2026-12-31s: R1 PRUNE EXECUTED +
+  undefined-fn gate [analyst ruling R1=A]:
+  8 dormant math edges REMOVED from kin
+  surface -- core_sharpe core_causal_ma
+  core_causal_std core_zeta_unfold core_gini
+  core_topk_share core_min_k_share core_chi2.
+  excised: kin_lang @B wrappers, SIGS
+  [regenerated, 120 builtins], HELPER_EDGES
+  [9->1: tautology_scan only], spec 5c rows,
+  ipc_wire_diff CASES. engine-room impls
+  [mc.*/sc.* in mathcore.py] untouched.
+  native gate fix: unregistered core_* now
+  refuses "undefined fn: X" matching python
+  [was "core edge not yet ported" for ANY
+  unmatched core_* -- bogus names included].
+  verified: 9-name prune probe byte-identical
+  refusals; tautology_scan organ edge
+  byte-identical [~80KB scan JSON]; sem
+  battery 57/57.
+  R2 RULED B: tautology_scan stays shim --
+  port = numpy lstsq/corrcoef battery on
+  100k-row panels, unbounded; endstate
+  option filed: producer-publish scan
+  artifact -> edge becomes 5e-style data-read
+  [would zero HELPER_EDGES].
+
+
+MINOR 2026-12-31t: 5f-T2 EXECUTED -- HELPER_EDGES
+  -> 0, shim layer dead [analyst "2 do"]:
+  core_tautology_scan is now a published-data
+  read. tautology_publish.py [mathcore root]
+  runs tautology_screen.scan_all() and writes
+  tautology_scan.json {generated_t, sla_s:7200,
+  scan} -- self-guarded ~hourly [3600s min
+  interval, stat()-only when fresh]. doctor
+  patrol calls it each cycle [tautology_scan
+  field in doctor_rows]. staleness contract
+  extended: doc may carry sla_s; edge returns
+  {data,age_s,stale} stale = age_s > sla_s
+  [default 1800 -- declarations unchanged].
+  python _ctaut reads the same artifact ->
+  parity by construction. organ
+  tautology_screen_kin unwraps .data. native
+  decl_doc_named/decl_wrap_sla generalized.
+  kin_engine_helper.py DELETED; HELPER_EDGES
+  emptied; helper_call unreachable scaffolding.
+  native no longer spawns python for ANY core
+  edge -- the dependent-engine shim era ends.
+
+MINOR 2026-12-31u: ask() NATIVE PORT +
+  engine_root fix [analyst ruling 1b + LLM
+  doctrine 2026-12-31]: native ask(prompt,
+  model, n_predict) spawns
+  `venv/bin/python smart_call.py --local
+  --model M --n-predict N -- PROMPT` -- the
+  estate's ONE smart-tier hook [smart_call.
+  local: ollama small model default
+  qwen2.5:3b, budget-guarded, fail-closed,
+  cost-ledgered] stays python-side. doctrine:
+  kin uses the SMALL model for rapid-try/
+  monitor roles only, never big-LLM inside
+  the organ language; ask() call sites are
+  opt-in per organ [organ_demo offline
+  canned path proves the verify/judge
+  pipeline runs model-free]. fixed latent
+  bug: smart_call.py/venv paths were cwd-
+  relative -> refused under isolated cwds
+  [census]; now resolved via engine_root()
+  matching python sys.path semantics.
+  verified: live ollama probe identical
+  {"out":"OK"} both impls; organ_demo
+  offline byte-identical. census BOTHERR-
+  DIFF on organ_demo is now LLM sampling
+  nondeterminism [two separate model calls
+  cannot byte-match even py-vs-py] --
+  parity boundary, not defect.
+
+MINOR 2026-12-31v: ENDSTATE FLIP + evaluator
+  fixes [analyst leans 1/2/3, KILL-N23]:
+  (1) release profile is the production
+      binary; all 18 *_kin.py lane shims
+      subprocess kin_native via kin_exec.py
+      [release preferred, debug fallback].
+      kin_lang.py = TIME-BOXED oracle --
+      census/batteries may diff until next
+      spec change, then it retires.
+  (2) re_findall group semantics PINNED:
+      0 groups -> full-match strings; 1
+      group -> the group STRING [was
+      wrongly [[g]] -- broke real-data
+      organs]; >=2 groups -> list of
+      group strings per match [python
+      tuple analogue; is_list() edge
+      filed]. re_* patterns are cached
+      per-Eval [python re-cache parity --
+      uncached compile was a measured
+      hotspot].
+  (3) organ_census: ask()-organs run with
+      'offline' argv; residual content
+      DIFF/BOTHERR-DIFF -> NONDET verdict;
+      error-STATE divergence [PYERR/
+      RSERR] never masked. NATIVE env
+      override KIN_NATIVE added; artifact
+      symlinks now include
+      tautology_scan.json.
+  CENSUS BLIND-SPOT FILED: isolated-cwd
+  organs never exercise real-data paths
+  [*.py scans, ledger reads] -- the
+  re_findall/regex bugs lived there.
+  root-cwd smoke pass for file-scanning
+  organs is the honest gap-closure.
+
+MINOR 2026-12-31w: ROOTDATA SMOKE [test-gap
+  closure, KILL-N23 follow-on]: organ_census
+  --rootdata runs every organ in cwds symlinked
+  to the FULL production root [16.9k entries]
+  so file-scanning organs exercise real-data
+  paths the isolated census cannot see.
+  write-through safety: dotfiles never linked
+  [estate state]; per-organ emitted filenames
+  [jsonl/json literals] unlinked before the
+  py/rs pair and restored after -- organs can
+  read production ledgers but never append
+  through them. verdict machinery identical
+  [IDENTICAL/BOTHERR/NONDET...]; emitted real
+  files still diffed per organ. ledger ->
+  organ_census_rootdata_rows.jsonl.
+  residual: computed (non-literal) output
+  names could still write through dir
+  symlinks [staging/ etc] -- same exposure
+  normal census already accepts.
+
+MINOR 2026-12-31x: ask() PURE-NATIVE OLLAMA
+  [analyst "2 a, kin to ollama as goal,
+  rust for now" -- supersedes the 31u
+  subprocess leg]: ask(prompt, model,
+  n_predict) now POSTs {OLLAMA_HOST|
+  http://localhost:11434}/api/generate
+  {model,prompt,stream:false,
+  options:{num_predict,temperature:0.2}}
+  over a minimal blocking TcpStream HTTP/
+  1.1 client [no format field --
+  _USE_FORMAT off on the smart_call
+  path]. model precedence: arg >
+  SMART_MODEL env > qwen2.5:3b-instruct.
+  metastate parity with smart_call.local:
+  autogen/staging/infer_queue.json gauge
+  [+1/-1, hourly reset, sibling-.lock
+  spin replaces flock -- best-effort
+  under contention, documented] and
+  infer_cost_rows.jsonl rows
+  {t,caller:"kin_native",model,dur_s,ok}.
+  budget gate intentionally absent:
+  python _autogen_caller() fires only on
+  /autogen/ frames -- kin organs never
+  qualify on EITHER impl. failure
+  collapse matches python: connect/
+  http/parse/timeout/None-response all
+  -> "ask: no response [budget/busy/
+  fail-closed]"; non-string prompt ->
+  "ask: prompt must be string"; https
+  OLLAMA_HOST refuses [no TLS in the
+  minimal client]. response:null ->
+  refusal; non-str response scalars
+  pass through as kin values [python
+  returns them raw].
+  cmp_order_val extended [rootdata
+  census catch]: List-vs-List element-
+  wise + Bool-as-int [python bool IS
+  int] -- scan_cost/provenance_dag
+  sort([value,lane]) pairs refused
+  "sort: bad types" on real data.
+  residual: NaN inside sorted lists --
+  python sorts silently-weird, native
+  refuses [filed, unobserved]; dict/
+  null comparisons still refuse both
+  sides [python TypeError].
+  verified: live probe {"out":"OK"}
+  zero-python; cost+queue rows land in
+  the same staging files; bad-model +
+  non-string-prompt refuse correctly;
+  sem battery 57/57.
+
+MINOR 2026-12-31y: core_walk SYMLINK
+  CONTRACT [rootdata census catch,
+  KILL-N26]: walk_collect now matches
+  os.walk exactly -- symlink-to-file
+  entries ARE yielded [metadata of
+  the TARGET: size+mtime followed];
+  symlink-to-dir entries are NOT
+  descended [followlinks=False];
+  broken symlinks skipped. prior
+  impl used DirEntry::metadata
+  [symlink_metadata] -> every
+  symlinked file invisible ->
+  state_audit n_state_files 79->0.
+  core_listdir/core_glob unaffected
+  [name-only surfaces].
+
+MINOR 2026-12-31z: str()/repr() ON
+  CONTAINERS = PYTHON REPR [frozen-
+  input census catch, KILL-N27]:
+  python str(list|dict) == repr() --
+  elements repr'd: strings
+  single-quoted w/ python escapes
+  [quote flips to " only when ' present
+  and " absent], True/False/None
+  capitalized, floats keep .0 via
+  py_float_repr, dict keys repr'd
+  per type [str quoted; int/bool/
+  null bare]. prior native emitted
+  to_json [JSON double-quotes,
+  lowercase literals] -- organs
+  stringifying containers for
+  vocab/ledger keys diverged
+  silently [kin_vocab_watch missed
+  a VOCAB-DELTA]. top-level str()
+  bool->'true'/'false' and repr()
+  str->raw-quoted stay kin-spec
+  [documented non-python surfaces].
+
+MINOR 2027-01-01a: v2.1 ORACLE RETIREMENT
+  EXECUTED [S1-B trigger fired -- spec bump
+  landed same day]. kin_lang.py deleted
+  [frozen copy: archive/kin_lang_oracle_
+  v2.py, reachable for golden generation
+  via kin/_oracle_ref.py symlink -- its
+  dirname math needs kin/-depth]. every
+  former in-process consumer now runs
+  native: kin_core_py.call_kin ->
+  `kin_native call` [JSON args over
+  argv; {'$kin_nf': tag} sentinel
+  objects carry non-finite floats
+  through strict JSON -- oracle
+  parity: non-finite refuses
+  identically in arithmetic],
+  verdict_noticer + lang_ab judge ->
+  native ABI/call, lang_ab bench ->
+  `kin_native bench` [OUT/BENCH/MEM
+  protocol byte-compatible],
+  tautology_publish _kinify inlined.
+  kin/kin wrapper: run/abi/call ->
+  native; check/bench RETIRED [lint
+  parity lives in core_kin_check
+  edge; benches = parity_corpus +
+  organ goldens]. organ_census
+  auto-degrades to native-only
+  OK/NERR/TIMEOUT verdicts [ORACLE
+  = isfile(kin_lang.py) -> False].
+  NEW instrument: kin/golden_check.
+  py -- oracle-leg vs native-leg
+  inside kin_frozen with full
+  state restore; appended-ledger
+  rows JSON-normalized [VOL fields
+  stripped] and diffed; --write-
+  golden regenerates
+  parity_corpus/golden/*.golden.
+  jsonl [stored goldens are
+  point-in-time captures, NOT a
+  rerun target -- ledger growth
+  since capture makes them
+  non-reproducible by construction;
+  the standing check is the live
+  oracle-vs-native leg pair].
+  verification stack post-retirement:
+  kin_parity [mathcore<->native,
+  367 MATCH/0 hard-div at retirement],
+  golden_check, organ_census
+  native leg, parity_corpus.
+
+APPENDIX A -- EBNF GRAMMAR [v2.0 candidate, derived
+from sections 1-8 + live parser 2026-12-31]
+=================================================
+purpose: the port's syntax contract. where prose and
+EBNF disagree, the INTERPRETER is truth and the
+spec gets patched -- this appendix exists to make
+disagreement findable, not to add semantics.
+
+program    ::= directive* (fn_def | stmt)* EOF
+directive  ::= 'use' STRING ';'
+fn_def     ::= 'fn' IDENT '(' params? ')' block
+params     ::= IDENT ('=' expr)? (',' IDENT ('=' expr)?)*
+             [',' '*' IDENT]?
+block      ::= '{' stmt* '}'
+stmt       ::= 'let' IDENT '=' expr ';'
+             | IDENT '=' expr ';'
+             | IDENT opassign expr ';'
+             | IDENT index+ ('='|opassign) expr ';'
+             | expr ';'
+             | 'return' expr ';'
+             | 'if' '(' expr ')' block ('elif' '(' expr ')'
+               block)* ('else' block)?
+             | 'for' '(' IDENT 'in' expr ')' block
+             | 'while' '(' expr ',' expr ')' block
+             | 'break' ';' | 'continue' ';'
+opassign   ::= '+='|'-='|'*='|'/='|'%='|'//='
+index      ::= '[' expr ']'
+expr       ::= orx ('?' expr ':' expr)?
+orx        ::= andx ('or' andx)*
+andx       ::= cmpx ('and' cmpx)*
+cmpx       ::= unary (('not')? cmprel unary)*
+             [left operand binds tighter than 'not';
+             'not in' is a single membership op]
+unary      ::= ('-'|'not'|'!') unary | postfix
+postfix    ::= primary ('(' args? ')'
+             | '[' expr ']'
+             | '[' expr? ':' expr? (':' expr?)? ']'
+             | '.' IDENT '(' args? ')')*
+primary    ::= NUMBER | STRING | FSTRING | 'true'
+             | 'false' | 'null' | IDENT
+             | '(' expr ')' | '{' dictitems? '}'
+             | '[' expr (',' expr)* ']'
+args       ::= expr (',' expr)*
+dictitems  ::= (literalkey ':' expr)? (','
+               literalkey ':' expr)* ','?
+literalkey ::= STRING | NUMBER | 'true'|'false'|'null'
+
+SEMANTIC NOTES [grammar can't carry]:
+- method-call postfix resolves BUILTIN names only;
+  bare '.IDENT' without call is a parse error
+- 'in'/'not in' are cmprel members: chains may mix
+  with ordering ops, middle operands eval once
+- f-string: 'f"' prefix; '{expr}' interpolates;
+  '{{' '}}' literal braces
+- while limit: expr must evaluate int >= 0; the
+  limit expr evaluates ONCE at loop entry
+- ternary/or/and: lazy; Refusal operand propagates
+- assignment is statement-level only; no nested
+  assignment expressions
+- slice on str|list only; dict has no slicing
+- 'use' only before any code stmt [comments/blanks
+  may precede]
+

@@ -1,0 +1,155 @@
+# fin_power_judge.kin -- kin judgment layer for the fin
+# instrument-sensitivity sweep [2026-12-26, 'do 1 in a
+# kin bundle']. python holds compute [noise_floor rungs];
+# kin holds CONTEXT: reads fin_power_rows.jsonl, computes
+# the floor-spread-vs-budget trend, emits the boundary
+# verdict. data-only bridge -- kin never re-runs floors.
+#
+# THE QUESTION: fin-momrev declares expected_rho=0.03
+# below the ~0.2 envelope -> nulls uninformative. does
+# floor budget change that? measured per rung:
+#   theft_std ~ C * n_candidates^alpha   [log-log slope]
+# alpha << 0 -> envelope improvable with budget
+# alpha ~ 0  -> budget-insensitive, need different
+#               instrument entirely
+#
+# run from PROJECT ROOT:
+#   ./kin run organs/fin_power_judge.kin
+# rows -> fin_power_judge_rows.jsonl
+
+use "../core/kin_util.kin";
+
+fn _variant(r) {
+  # pre-variant rows lack the fields -> they were the
+  # bootstrap/default ladder [first fin_power run]
+  let v = str(get(r, "null_model")) + "/"
+          + str(get(r, "sampler_kind"));
+  if (v == "null/null") { return "bootstrap/default"; }
+  return v;
+}
+
+
+fn _nums(rows) {
+  # extract numeric rung fields; skip malformed rows
+  let out = [];
+  for (r in rows) {
+    if (not is_dict(r)) { continue; }
+    if (get(r, "verdict") != "power-rung") { continue; }
+    if (not has(r, "n_candidates") or not has(r, "theft_std")
+        or not has(r, "n_mocks")) { continue; }
+    let nc = get(r, "n_candidates");
+    let ts = get(r, "theft_std");
+    if (not is_num(nc) or not is_num(ts) or nc <= 0
+        or ts <= 0) { continue; }
+    push(out, {"nc": nc, "nm": get(r, "n_mocks"),
+               "std": ts, "p95": get(r, "theft_p95"),
+               "mx": get(r, "theft_max"),
+               "real": get(r, "real_best"),
+               "tag": get(r, "verdict_tag"),
+               "variant": _variant(r)});
+  }
+  return out;
+}
+
+fn _loglog_slope(pts) {
+  # slope of ln(y) vs ln(x) over points [{x,y}]
+  let n = len(pts);
+  if (n < 2) { return null; }
+  let sx = 0; let sy = 0;
+  for (p in pts) { sx = sx + p["lx"]; sy = sy + p["ly"]; }
+  let mx = sx / n; let my = sy / n;
+  let sxy = 0; let sxx = 0;
+  for (p in pts) {
+    sxy = sxy + (p["lx"] - mx) * (p["ly"] - my);
+    sxx = sxx + (p["lx"] - mx) * (p["lx"] - mx);
+  }
+  if (sxx == 0) { return null; }
+  return sxy / sxx;
+}
+
+fn _verdict_class(alpha, tags) {
+  # mechanical classification of the measured trend
+  if (alpha == null) { return "INSUFFICIENT-RUNGS"; }
+  let distinct = [];
+  for (t in tags) {
+    if (is_str(t)) {
+      let c = contains(distinct, t);
+      if (not is_err(c) and c == false) {
+        push(distinct, t);
+      }
+    }
+  }
+  if (len(distinct) > 1) { return "BUDGET-SENSITIVE"; }
+  if (alpha < -0.3) { return "ENVELOPE-IMPROVABLE"; }
+  if (alpha > -0.1) { return "BUDGET-INSENSITIVE"; }
+  return "MARGINAL-TREND";
+}
+
+fn main(args) {
+  let src = _arg(args, 0, "fin_power_rows.jsonl");
+  let out = _arg(args, 1, "fin_power_judge_rows.jsonl");
+  let state_path = out + ".state.json";
+
+  let st = {"done": []};
+  let raw = load(state_path);
+  if (not is_err(raw)) {
+    let p = json_parse(raw);
+    if (not is_err(p) and is_dict(p) and has(p, "done")) {
+      st = p;
+    }
+  }
+  let done = {};
+  for (f in get(st, "done")) { set(done, f, 1); }
+
+  let tail = core_tail_jsonl(src, 200);
+  if (is_err(tail)) { return {"error": reason(tail)}; }
+  let rungs = _nums(get(tail, "rows"));
+  # dedup on variant+n_mocks+n_candidates [variants share
+  # budgets -- mixing them would corrupt the trend]
+  let seen = {};
+  for (r in rungs) {
+    let k = r["variant"] + "|" + str(r["nm"])
+            + "x" + str(r["nc"]);
+    if (not has(done, k)) {
+      set(seen, k, r);
+      set(done, k, 1);
+    }
+  }
+  # group new rungs by variant
+  let groups = {};
+  for (k in keys(seen)) {
+    let r = get(seen, k);
+    if (not has(groups, r["variant"])) {
+      set(groups, r["variant"], []);
+    }
+    let g = get(groups, r["variant"]);
+    push(g, {"x": r["nc"], "y": r["std"],
+             "lx": ln(r["nc"]), "ly": ln(r["std"]),
+             "tag": r["tag"]});
+  }
+  let vkeys = keys(groups);
+  if (len(vkeys) == 0) {
+    return {"judged": 0, "note": "no new rungs"};
+  }
+  for (vk in vkeys) {
+    let pts = get(groups, vk);
+    let tags = [];
+    for (p in pts) { push(tags, get(p, "tag")); }
+    let alpha = _loglog_slope(pts);
+    let cls = _verdict_class(alpha, tags);
+    let orow = {"t": core_now(), "verdict": cls,
+                "family": "fin-power-judge",
+                "variant": vk, "rungs": len(pts),
+                "alpha_std_vs_cands": alpha,
+                "verdict_tags": tags,
+                "index": {"context": "fin-power-judge",
+                          "scale": "budget-trend",
+                          "objective": "envelope-vs-budget"}};
+    let er = core_emit_row(out, orow);
+    if (is_err(er)) { return {"error": reason(er)}; }
+    print(vk + " -> " + cls + " alpha=" + str(alpha));
+  }
+  let sv = save(state_path, to_json({"done": keys(done)}));
+  if (is_err(sv)) { return {"error": reason(sv)}; }
+  return {"judged": len(vkeys), "variants": vkeys};
+}

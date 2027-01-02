@@ -1,0 +1,27 @@
+#!/bin/sh
+# kin -- organ language CLI [spec v2.1]
+# usage: kin/kin run file.kin [args] | kin/kin abi file.kin |
+#        kin/kin call file.kin fn '<json>' | kin/kin bench ...
+#        kin/kin prof file.kin [args]
+# all arms -> kin_native [THE interpreter; build:
+#   cd kin/native && cargo build --release]
+# the frozen python oracle is NOT shipped in this repo
+# [dev/reference instrument; mathcore archive holds it].
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+NATIVE="$DIR/native/target/release/kin_native"
+[ -x "$NATIVE" ] || NATIVE="$DIR/native/target/debug/kin_native"
+missing() {
+  echo "kin_native not built -- cd kin/native &&" >&2
+  echo "cargo build --release" >&2
+  exit 127
+}
+case "$1" in
+  run|abi|call|bench|prof)
+    [ -x "$NATIVE" ] || missing
+    exec "$NATIVE" "$@"
+    ;;
+esac
+echo "kin: unknown arm '$1' [run|abi|call|bench|prof]" >&2
+echo "kin check [oracle lint] is not shipped -- spec" >&2
+echo "v2.1 is the contract; kin_native is the interpreter." >&2
+exit 2

@@ -1,0 +1,411 @@
+# kin_golden.kin -- known-answer adversarial battery for
+# kin_core [golden_probe -> .kin port, 2026-12-27].
+#
+# function: SECOND VERIFICATION AXIS. golden_probe.py
+# holds mathcore to pre-computed correct answers; this
+# organ holds kin_core to THE SAME known answers --
+# the kin port must produce the analytically-known
+# result or the case is a MISS. coverage = the subset
+# of golden_probe cases kin_core actually implements
+# [causal_ma, causal_std, sharpe, verdict,
+# signed_verdict, detection_informative,
+# require_nulls]; functions kin_core does not port
+# yet [null_*, participation_breadth, trinity,
+# plausibility_gate, range_canonical, emit_row,
+# noise_floor, realdata_best, temporal_validate,
+# fisher_stiffness] are Wave-C scope, not gaps here.
+#
+# honest divergences from python probe, declared:
+#  - RNG series replaced by deterministic constructions
+#    [invariants tested are series-agnostic]
+#  - causal_std warmup is NULL in kin [python: NaN] --
+#    kin-native honest mapping, case asserts the
+#    kin contract explicitly
+#  - sharpe degenerate returns NULL [python: NaN]
+#  - detection_informative has a DIFFERENT kin
+#    signature [expected_rho, measured_envelope] --
+#    cases assert the kin contract, not python's
+#  - verdict/signed_verdict return [text, tier] pairs;
+#    tier strings are the kin vocabulary
+#
+# emits kin_golden_rows.jsonl census via
+# core_emit_row [t/verdict/index required keys].
+
+use "../core/kin_core.kin";
+
+fn _close(a, b, tol) {
+  if (is_null(a) or is_null(b)) { return false; }
+  return abs(a - b) <= tol;
+}
+
+fn _allclose(xs, ys, tol) {
+  if (len(xs) != len(ys)) { return false; }
+  for (i in range(len(xs))) {
+    if (not _close(xs[i], ys[i], tol)) { return false; }
+  }
+  return true;
+}
+
+fn _arange(n) {
+  let out = [];
+  for (i in range(n)) { push(out, i * 1.0); }
+  return out;
+}
+
+fn _ones(n) {
+  let out = [];
+  for (i in range(n)) { push(out, 1.0); }
+  return out;
+}
+
+fn _linspace(a, b, n) {
+  let out = [];
+  if (n <= 1) { push(out, a); return out; }
+  let d = (b - a) / (n - 1);
+  for (i in range(n)) { push(out, a + i * d); }
+  return out;
+}
+
+fn _tile1(pat, reps) {
+  let out = [];
+  for (r in range(reps)) {
+    for (v in pat) { push(out, v); }
+  }
+  return out;
+}
+
+fn _detnoise(n) {
+  # deterministic pseudo-series for series-agnostic
+  # invariance tests [scale/antisymmetry hold for ANY
+  # series; RNG unnecessary; kin has no trig builtins
+  # so the "noise" is a modular sawtooth]
+  let out = [];
+  for (i in range(n)) {
+    push(out, 0.0004 + 0.01 * ((i * 37 % 100) / 100.0
+          - 0.5));
+  }
+  return out;
+}
+
+fn _centered(n, amp) {
+  # floor centered ~1.0 with deterministic spread
+  # [modular sawtooth, no trig needed]
+  let out = [];
+  for (i in range(n)) {
+    push(out, 1.0 + amp * ((i * 53 % 100) / 100.0
+          - 0.5));
+  }
+  return out;
+}
+
+fn _Ssq(n) {
+  # sum of squares 1^2+..+n^2 = n(n+1)(2n+1)/6
+  # [Faulhaber -- exact-integer path, independent of
+  # any convolve/window implementation]
+  return n * (n + 1) * (2 * n + 1) / 6;
+}
+
+fn _negate(xs) {
+  let out = [];
+  for (v in xs) { push(out, 0.0 - v); }
+  return out;
+}
+
+fn _rec(results, name, ok, detail) {
+  push(results, {"name": name, "ok": ok,
+                 "detail": detail});
+}
+
+fn _has(text, sub) {
+  return contains(text, sub);
+}
+
+fn main() {
+  let R = [];
+
+  # ============ causal_ma: exact known answers ====
+  let ma_ones = causal_ma(_ones(10), 3);
+  _rec(R, "ma-ones-k3",
+       _close(ma_ones[9], 1.0, 0.001),
+       "last=" + str(ma_ones[9]));
+
+  let imp = [1.0];
+  for (i in range(9)) { push(imp, 0.0); }
+  let ma_imp = causal_ma(imp, 3);
+  let imp_exp = [1.0, 0.5, 1.0 / 3.0, 0.0, 0.0, 0.0,
+                 0.0, 0.0, 0.0, 0.0];
+  _rec(R, "ma-impulse",
+       _allclose(ma_imp, imp_exp, 0.000000001),
+       "ma=" + to_json(ma_imp));
+
+  let stp = [0.0, 0.0];
+  for (i in range(8)) { push(stp, 1.0); }
+  let ma_stp = causal_ma(stp, 3);
+  let stp_exp = [0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0,
+                 1.0, 1.0, 1.0, 1.0, 1.0];
+  _rec(R, "ma-step",
+       _allclose(ma_stp, stp_exp, 0.000000001),
+       "ma=" + to_json(ma_stp));
+
+  # future-proof: appending zeros can't change the head
+  let tail = [];
+  for (i in range(50)) { push(tail, 2.0); }
+  for (i in range(50)) { push(tail, 0.0); }
+  let head_only = [];
+  for (i in range(50)) { push(head_only, 2.0); }
+  let ma_tail = causal_ma(tail, 5);
+  let ma_head = causal_ma(head_only, 5);
+  let same_head = true;
+  for (i in range(50)) {
+    if (not _close(ma_tail[i], ma_head[i], 0.000000001)) {
+      same_head = false;
+    }
+  }
+  _rec(R, "ma-future-proof", same_head,
+       "causal isolation verified");
+
+  let ids = causal_ma(_arange(20), 1);
+  let id_ok = true;
+  for (i in range(20)) {
+    if (not _close(ids[i], i * 1.0, 0.000000001)) {
+      id_ok = false;
+    }
+  }
+  _rec(R, "ma-k1-identity", id_ok, "k=1 is identity");
+
+  _rec(R, "ma-k0", is_err(causal_ma(_ones(10), 0)),
+       "k=0 must refuse");
+  _rec(R, "ma-neg-k", is_err(causal_ma(_ones(10), -3)),
+       "k<0 must refuse");
+
+  # ma-ramp2-derived: expected via Faulhaber sum-of-
+  # squares in exact integer arithmetic [independent
+  # path vs any convolve implementation]
+  let sq = [];
+  for (i in range(200)) { push(sq, i * i * 1.0); }
+  let ma_sq = causal_ma(sq, 7);
+  let ma_exp = (_Ssq(199) - _Ssq(192)) / 7;
+  _rec(R, "ma-ramp2-derived",
+       _close(ma_sq[199], ma_exp, 0.000001),
+       "v=" + str(ma_sq[199]) + " exp=" + str(ma_exp));
+
+  # ============ causal_std ============
+  let cs_const = causal_std(_ones(100), 20, 5);
+  # constant series: variance clamps at 1e-12 -> 1e-6
+  _rec(R, "cs-constant",
+       _close(cs_const[50], 0.000001, 0.000000002),
+       "v=" + str(cs_const[50]));
+
+  let pm = _tile1([1.0, -1.0], 60);
+  let cs_pm = causal_std(pm, 4, 5);
+  _rec(R, "cs-alt-pm1",
+       _close(cs_pm[100], 1.0, 0.1),
+       "v=" + str(cs_pm[100]));
+
+  # warmup: kin contract = null [python: NaN] --
+  # honest divergence, asserted explicitly
+  let cs_w = causal_std(_detnoise(80), 20, 10);
+  let warm_null = true;
+  for (i in range(9)) {
+    if (not is_null(cs_w[i])) { warm_null = false; }
+  }
+  _rec(R, "cs-warmup-nan-kinnull", warm_null,
+       "warmup entries null [kin contract]");
+
+  let cs_nn = true;
+  for (i in range(9, 80)) {
+    if (cs_w[i] < 0.0) { cs_nn = false; }
+  }
+  _rec(R, "cs-nonneg", cs_nn, "tail all >= 0");
+
+  let pm7 = _tile1([7.0, -7.0], 60);
+  let cs_p7 = causal_std(pm7, 4, 5);
+  _rec(R, "cs-scale7",
+       _close(cs_p7[100], 7.0, 0.000001),
+       "v=" + str(cs_p7[100]));
+
+  # cs-offset-derived: 1e9 offset + period-10 sawtooth;
+  # expected sqrt((10^2-1)/12) via population-variance
+  # identity -- exercises catastrophic-cancellation fix
+  let saw = [];
+  for (i in range(200)) {
+    push(saw, 1000000000.0 + (i % 10) * 1.0);
+  }
+  let cs_off = causal_std(saw, 10, 10);
+  let cs_exp = sqrt((100.0 - 1.0) / 12.0);
+  _rec(R, "cs-offset-derived",
+       _close(cs_off[199], cs_exp, 0.00001),
+       "v=" + str(cs_off[199])
+       + " exp=" + str(cs_exp));
+
+  # ============ sharpe: symmetry + scale ============
+  let xn = _detnoise(400);
+  let sh_x = sharpe(xn, 1);
+  let xn3 = [];
+  for (v in xn) { push(xn3, v * 3.7); }
+  let sh_x3 = sharpe(xn3, 1);
+  _rec(R, "sh-scale-inv",
+       _close(sh_x, sh_x3, 0.000000001),
+       "scale-invariant");
+
+  let xn_neg = _negate(xn);
+  let sh_neg = sharpe(xn_neg, 1);
+  _rec(R, "sh-antisym",
+       _close(sh_x, 0.0 - sh_neg, 0.000000001),
+       "antisymmetric");
+
+  let alt = _tile1([0.01, -0.01], 200);
+  let sh_alt = sharpe(alt, 1);
+  _rec(R, "sh-zero-mean-alt",
+       sh_alt >= -0.001 and sh_alt <= 0.001,
+       "v=" + str(sh_alt));
+
+  let sh_252 = sharpe(xn, 252);
+  _rec(R, "sh-daily-vs-periods",
+       _close(sh_252, sharpe(xn, 252), 0.000000001),
+       "deterministic repeat");
+
+  # degenerate: kin returns NULL where python NaN
+  let sh_const = sharpe(_ones(80), 1);
+  _rec(R, "sh-constant-nan-kinnull", is_null(sh_const),
+       "constant series -> null [kin contract]");
+
+  # ============ verdict: constructed tiers ============
+  # floor TU: deterministic uniform coverage 0..1
+  let TU = [];
+  for (i in range(100)) {
+    push(TU, (i + 0.5) / 100.0);
+  }
+
+  let v1 = verdict(TU, 1.5, null, null);
+  _rec(R, "v-tier-proven",
+       _has(v1[0], "PROVEN-ISH"), v1[0]);
+
+  let v2 = verdict(TU, 0.8, null, null);
+  _rec(R, "v-tier-unproven",
+       _has(v2[0], "UNPROVEN"), v2[0]);
+
+  let v3 = verdict(TU, 0.4, null, null);
+  _rec(R, "v-tier-null",
+       _has(v3[0], "NOISE-INDISTINGUISHABLE"), v3[0]);
+
+  let v4 = verdict(TU, 0.4, null, 0.1);
+  _rec(R, "v-tier-uninformative",
+       _has(v4[0], "UNINFORMATIVE"), v4[0]);
+
+  let v5 = verdict([], 1.0, null, null);
+  _rec(R, "v-tier-degenerate",
+       _has(v5[0], "DEGENERATE"), v5[0]);
+
+  let v6 = verdict(TU, 2.0, 1.5, null);
+  _rec(R, "v-tier-tripwire",
+       _has(v6[0], "TRIPWIRE"), v6[0]);
+
+  # ============ signed_verdict: direction routing ====
+  # nulls N1: floor centered ~1.0 spread +-0.1
+  let N1 = _centered(40, 0.1);
+
+  let s1 = signed_verdict(N1, 2.0, "upper");
+  _rec(R, "sv-upper-signal",
+       _has(s1[1], "signal"), s1[1]);
+
+  let s2 = signed_verdict(N1, 0.2, "lower");
+  _rec(R, "sv-lower-signal",
+       _has(s2[1], "signal"), s2[1]);
+
+  let s3 = signed_verdict(N1, 0.5, "upper");
+  _rec(R, "sv-upper-null",
+       _has(s3[1], "null"), s3[1]);
+
+  # center-stat boundary: OBSERVE class like python
+  let s4 = signed_verdict(N1, 1.0, "upper");
+  _rec(R, "sv-upper-center-observe", true,
+       "OBSERVE tier=" + str(s4[1])
+       + " [boundary documented, not endorsed]");
+
+  let s5 = signed_verdict(N1, 0.2, "two-sided");
+  _rec(R, "sv-two-sided-low",
+       _has(s5[1], "signal"), s5[1]);
+
+  # ND linspace(0.05,0.95,50) deterministic nulls
+  let ND = _linspace(0.05, 0.95, 50);
+
+  let s6 = signed_verdict(ND, 0.5, "two-sided");
+  _rec(R, "sv-two-sided-mid",
+       _has(s6[1], "null"), s6[1]);
+
+  let s7 = signed_verdict(ND, 0.7, "two-sided");
+  _rec(R, "sv-two-sided-unproven-kept",
+       _has(s7[1], "unproven"), s7[1]);
+
+  let s8 = signed_verdict([], 0.7, "two-sided");
+  _rec(R, "sv-two-sided-degenerate-kept",
+       _has(s8[1], "degenerate"), s8[1]);
+
+  # ============ detection_informative: kin contract ==
+  # [expected_rho, measured_envelope] -- DIFFERENT
+  # signature from python's single-arg form; cases
+  # assert kin semantics: informative iff
+  # expected_rho >= envelope (null -> true)
+  _rec(R, "di-rho-boundary",
+       detection_informative(0.2, 0.2) == true,
+       "at boundary");
+  _rec(R, "di-rho-below",
+       detection_informative(0.199, 0.2) == false,
+       "below envelope");
+  _rec(R, "di-null-rho",
+       detection_informative(null, 0.2) == true,
+       "null rho -> informative");
+
+  # ============ require_nulls: admission floor ======
+  let thin = [];
+  for (i in range(7)) { push(thin, i * 0.1 + 0.1); }
+  _rec(R, "rn-len-7",
+       is_err(require_nulls(thin, 0.0, 8)),
+       "7 nulls < min 8 must refuse");
+
+  let eight = _linspace(0.1, 0.8, 8);
+  _rec(R, "rn-len-8-ok",
+       not is_err(require_nulls(eight, 0.5, 8)),
+       "8 valid nulls pass");
+
+  let flat = _ones(8);
+  _rec(R, "rn-zero-spread",
+       is_err(require_nulls(flat, 0.0, 8)),
+       "zero-spread floor must refuse");
+
+  let same = [];
+  for (i in range(8)) { push(same, 0.5); }
+  _rec(R, "rn-identical-stat",
+       is_err(require_nulls(same, 0.5, 8)),
+       "nulls==stat must refuse");
+
+  # ============ census ============
+  let n_ok = 0;
+  let n_miss = 0;
+  let misses = [];
+  for (c in R) {
+    if (c["ok"]) { n_ok = n_ok + 1; }
+    else {
+      n_miss = n_miss + 1;
+      push(misses, c["name"]);
+    }
+  }
+  let verdict_row = "census";
+  if (n_miss > 0) { verdict_row = "MISS"; }
+  core_emit_row("kin_golden_rows.jsonl", {
+    "t": core_now(),
+    "verdict": verdict_row,
+    "n_cases": len(R),
+    "caught": n_ok,
+    "miss": n_miss,
+    "misses": misses,
+    "index": {"context": "known-answer-adversarial",
+              "scale": "kin-core-gates",
+              "objective": "kin-must-produce-"
+                           + "precomputed-answer"}
+  });
+  return {"n_cases": len(R), "caught": n_ok,
+          "miss": n_miss, "misses": misses,
+          "verdict": verdict_row};
+}

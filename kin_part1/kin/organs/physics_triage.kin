@@ -1,0 +1,123 @@
+# physics_triage.kin -- P2 degenerate-regime pre-screen for
+# verify_physics [2026-12-26]. kin judges PARAMETER REGIMES
+# before the lane burns ~1s/specimen on QR integration.
+#
+# WHAT IT IS: an evidence organ, NOT a gate. every specimen
+# gets a TRIAGE row {flags[], regime params}; flags mark
+# regimes where the integrator is structurally suspect.
+# nothing is skipped -- director_queue ordering and future
+# admission decisions consume the flags; the lane still
+# verifies everything. refusal-tier flags [ANTI-DAMPING,
+# NONFINITE] are the ones that would justify skipping IF
+# the analyst ever admits triage-as-filter.
+#
+# RULES [conservative envelopes around measured bank
+# params: gam 0.04-0.31, F 0.13-0.74, w 0.54-1.49, |gv|<2]:
+#   ANTI-DAMPING   gam < 0     energy injection unbounded
+#   LOW-DAMPING    gam < 0.005 transients dominate QR window
+#   NO-DRIVE       F <= 0      autonomous -- different physics
+#   DRIVE-OOD      w <= 0 or w > 10   outside drive envelope
+#   STIFF          max|gv coeff| > 50  dt=0.02 stability risk
+#   NONFINITE      any param non-finite [refuse-tier]
+#
+# run from PROJECT ROOT:
+#   ./kin run organs/physics_triage.kin
+#   ./kin run organs/physics_triage.kin "specimen_paf_*.npz" out.jsonl
+# dedup: <out>.state.json -- each specimen triaged once.
+
+use "../core/kin_util.kin";
+
+fn _flags(p) {
+  # p = {drv:[gam,F,w], gv:[...]} -> flag list
+  let fl = [];
+  let drv = get(p, "drv");
+  let gv = get(p, "gv");
+  if (not is_list(drv) or len(drv) < 3) {
+    return ["BAD-DRV"];
+  }
+  let gam = drv[0];
+  let F = drv[1];
+  let w = drv[2];
+  if (not is_finite(gam) or not is_finite(F) or not is_finite(w)) {
+    push(fl, "NONFINITE");
+  }
+  if (gam < 0) { push(fl, "ANTI-DAMPING"); }
+  if (gam >= 0 and gam < 0.005) { push(fl, "LOW-DAMPING"); }
+  if (F <= 0) { push(fl, "NO-DRIVE"); }
+  if (w <= 0 or w > 10) { push(fl, "DRIVE-OOD"); }
+  if (is_list(gv)) {
+    let mx = 0;
+    for (c in gv) {
+      if (is_num(c)) {
+        let ac = abs(c);
+        if (not is_err(ac) and is_finite(ac) and ac > mx) {
+          mx = ac;
+        }
+      }
+    }
+    if (mx > 50) { push(fl, "STIFF"); }
+  }
+  return fl;
+}
+
+fn main(args) {
+  let pattern = _arg(args, 0, "specimen_paf_*.npz");
+  let out = _arg(args, 1, "physics_triage_rows.jsonl");
+  let state_path = out + ".state.json";
+
+  let st = {"done": []};
+  let raw = load(state_path);
+  if (not is_err(raw)) {
+    let p = json_parse(raw);
+    if (not is_err(p) and is_dict(p) and has(p, "done")) {
+      st = p;
+    }
+  }
+  let done = {};
+  for (f in get(st, "done")) { set(done, f, 1); }
+
+  let files = core_glob(pattern);
+  if (is_err(files)) {
+    return {"error": reason(files)};
+  }
+  let n_done = 0;
+  let n_flagged = 0;
+  for (f in files) {
+    if (has(done, f)) { continue; }
+    let params = core_npz_params(f);
+    if (is_err(params)) {
+      let orow = {"t": core_now(), "verdict": "TRIAGE-ERR",
+                  "file": f, "flags": ["LOAD-FAIL"],
+                  "family": "paf-physics-triage",
+                  "index": {"context": "physics-triage",
+                            "scale": "param-envelope",
+                            "objective": "degenerate-regime-census"}};
+      let er = core_emit_row(out, orow);
+      if (is_err(er)) { return {"error": reason(er)}; }
+      set(done, f, 1);
+      n_done = n_done + 1;
+      continue;
+    }
+    let fl = _flags(params);
+    let drv = get(params, "drv");
+    let verdict = "TRIAGE-CLEAN";
+    if (len(fl) > 0) { verdict = "TRIAGE-FLAGGED"; }
+    let orow = {"t": core_now(), "verdict": verdict,
+                "file": f, "flags": fl,
+                "gam": drv[0], "F": drv[1], "w": drv[2],
+                "family": "paf-physics-triage",
+                "index": {"context": "physics-triage",
+                          "scale": "param-envelope",
+                          "objective": "degenerate-regime-census"}};
+    let er = core_emit_row(out, orow);
+    if (is_err(er)) { return {"error": reason(er)}; }
+    set(done, f, 1);
+    n_done = n_done + 1;
+    if (len(fl) > 0) { n_flagged = n_flagged + 1; }
+  }
+  let sv = save(state_path,
+                to_json({"done": keys(done)}));
+  if (is_err(sv)) { return {"error": reason(sv)}; }
+  return {"triaged": n_done, "flagged": n_flagged,
+          "pattern": pattern, "out": out};
+}

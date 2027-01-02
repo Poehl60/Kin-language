@@ -1,0 +1,203 @@
+KIN-FAST SPEC v0.4 -- RATIFIED [2027-01-01]
+========================================
+status: RATIFIED 2027-01-01 [analyst ruling B:
+contract-only ratification; enforcement
+machinery revival deferred to first producer
+demand]. machinery history: gate+runner+
+selftest proven 2026-12-31; lane_digest.kin
+transcribe-class producer passed gate +
+staging handoff; kin_audit_fast.kin audit
+organ landed [kin/organs/]. ENFORCEMENT
+STATUS post-v2.1: kin_fast_check.py +
+kin_fast_run.py are ARCHIVED [imported
+kin_lang oracle, retired KILL-N28]; `kin
+check` subcommand retired. contract.json
+v2 schema + kin_audit_fast.kin validator
+port remain live references. REVIVAL PATH
+when producer demand returns: produce()
+via `kin_native call`; lint via
+core_kin_check edge [counts-only -- TAIL
+gate's AST-level emission inspection is
+the one real port cost]; contract/schema
+validation stays python engine-room.
+companion to
+  kin/KIN_SPEC.txt v2.1 [RATIFIED -- the
+    semantic contract; this overlay governs
+    only the producer profile]
+  kin/native/kin_native [THE interpreter]
+
+0. DOCTRINE
+-----------
+one language, two purposes [analyst 2026-12-31]:
+  kin      = the STANDARD. slow-and-very-correct.
+             judge/audit organs. correctness only,
+             speed irrelevant. full builtin surface.
+             THIS IS KIN_SPEC v1.0 -- no changes.
+  kin-fast = the PRODUCER profile. same syntax, same
+             semantics, same interpreter. contract-
+             correct, content unconstrained. emits
+             candidate artifacts only -- never verdicts,
+             never promotes. terminates in kin check.
+
+load-bearing boundary [measured envelope]: CONTENT is
+free [wrong numbers, wrong claims, nonsense math all
+legal]; CONTRACT is strict [schema, types, bounds,
+parseable output, no invented paths]. without contract
+correctness kin spends its cycles parsing garbage
+instead of judging content.
+
+1. WHAT KIN-FAST IS NOT
+-----------------------
+- NOT a dialect. no new grammar, no new semantics, no
+  interpreter fork. a .kin file is a .kin file.
+- NOT a verdict layer. producer organs cannot write
+  verdicts, cannot promote, cannot touch approved
+  surfaces.
+- NOT exempt from kin check. every kin-fast file must
+  pass `kin check` clean [problems = errors] plus the
+  producer gate below.
+
+2. PROFILE ENFORCEMENT [convention + gate, no spec bump]
+-------------------------------------------------------
+STRICT ENVELOPE / LOOSE CORE [analyst 2026-12-31]:
+kin can be the core standard while a WIDE RANGE of
+syntax is allowed -- the constraint is positional:
+  HEAD  [first ~10%] STRICT -- contract zone: file
+        purpose, fn produce signature, input/output
+        schema echo, imports/use lines. machine-verified
+        against <name>.contract.json. wrong head =
+        artifact dead on arrival.
+  CORE  [middle ~80%] LOOSE -- wide syntax freedom,
+        any kin-legal construct, content unconstrained.
+        kin check still applies [it is kin] but no
+        producer-specific gates beyond that.
+  TAIL  [last ~10%] STRICT -- emission zone: the
+        return/candidate dict shape, schema-conformant
+        keys, no verdict writes. machine-verified.
+Mechanical note: zones are LOGICAL not literal line
+fractions -- HEAD = leading contract block + fn
+produce signature; TAIL = produce()'s return
+expression(s). the ~10% is the shape, not the meter.
+Rationale: models improvise in the middle; correctness
+is cheapest at the edges. a wrong contract wastes the
+whole artifact; sloppy middle still yields auditable
+candidates. verification cost concentrates where it is
+cheapest.
+
+kin-fast organs live in  kin/fast/  [new dir].
+Producer gate = kin/kin_fast_check.py [new tool]:
+  1. `kin check` on the file [existing gate]
+  2. HEAD gate: fn produce(input)->dict signature +
+     contract.json echo present and conformant
+  3. TAIL gate: emission block returns dict matching
+     output_schema [required keys + types, v0.1]
+  4. forbidden-builtin scan: verdict/promotion writes
+     [core_emit_row/core_append_jsonl aimed at
+       *_rows.jsonl verdict ledgers; core_dedupe_emit
+       to promotion paths] -> Refuse
+  5. determinism scope: producer organs run under the
+     same determinism rules as auditors [no ask() in
+     organs unless flagged]
+
+3. ARTIFACT HANDOFF
+-------------------
+kin-fast produce(input) -> candidate dict ->
+  staging quarantine [staging/kinfast-<ts>-<name>/]
+    proposal.json   [the candidate + contract echo]
+    evidence.json   [inputs seen, refs touched]
+-> kin-slow audit organ [existing kin_* auditors or
+   dedicated kin_audit_fast.kin] checks contract +
+   evidence -> verdict row -> analyst ratifies.
+
+nothing self-promotes. staging is quarantine; approval
+is analyst-only [tier-3 doctrine unchanged].
+
+4. BUILTIN SURFACE
+------------------
+kin-fast MAY use: full expression/builtin surface
+  INCLUDING core_* engine-room reads [math_engine is
+  shared -- core_sharpe, core_zeta_unfold, core_*
+  scanners etc. are the fast engine's hands].
+kin-fast MAY NOT use: verdict writes, ledger promotion,
+  approved_lanes/pin mutation, network fetch organs
+  [web_fetch stays a lane, not a builtin].
+Enforcement = the gate's forbidden-builtin scan, not
+  grammar. v0.4: the scan bans forbidden names as
+  REFERENCES anywhere in producer fns [call head,
+  let-binding, dict-stored] -- the `let f =
+  core_append_jsonl` alias bypass is closed
+  [stupid-test find: alias wrote a real ledger row
+  through a clean gate]. residual hole: reflection-
+  class obfuscation does not exist in kin's value
+  model, so name-reference ban IS the complete
+  surface for this threat; computed/dynamic dispatch
+  still warns via kin-check.
+
+5. VERSIONING
+-------------
+KIN_SPEC.txt stays the ratified semantic
+contract [v2.1 as of 2027-01-01; this
+overlay never versions it].
+kin-fast is an OVERLAY spec: where this file and
+KIN_SPEC conflict, KIN_SPEC wins for shared semantics;
+this file governs only the producer profile.
+Overlay changes = this file's rev only.
+
+6. RATIFICATION RECORD [2026-12-31]
+------------------------------------
+analyst rulings + landed references:
+- contract.json schema depth: FULL DEPTH [analyst
+  2026-12-31]. contract_version 2 = JSON-Schema
+  subset enforced by kin_fast_check._v2_validate --
+  type/required/properties/items/enum/minimum/
+  maximum/minLength/maxLength/additionalProperties/
+  union types; unknown keyword REFUSES [closed
+  contract language: a constraint the checker cannot
+  enforce is false confidence]. uniform rigor
+  doctrine [analyst]: first 10% and last 10% of a
+  contract carry the same correctness bar -- input
+  schema now enforced at the door in kin_fast_run
+  [was output-only before this ruling].
+  lane_digest.contract.json migrated to v2 as the
+  reference. v1 {key: typename} contracts still
+  accepted [backward compat, _schema_problems path].
+- runner semantics: kin_fast_run.py IS the produce
+  path [resolved by lane_digest: gate -> run ->
+  staging bundle -> kin_audit_fast audit, loop closed]
+- naming: kin/fast/ dir [confirmed -- zero grammar
+  delta held in practice]
+- first organ: lane_digest.kin [transcribe-class,
+  admitted + audited]
+
+CHANGELOG
+---------
+v0.1->v0.2 2026-12-31: contract v2 full-depth schema
+  + input-side enforcement landed per analyst ruling.
+  spec remains DRAFT until analyst ratifies this rev.
+v0.2->v0.3 2026-12-31: schema COHERENCE rule added
+  [stupid-test find]: keyword on incompatible type
+  [minimum on string etc] is a silent no-op constraint
+  = false confidence; _v2_schema_coherent walks every
+  contract node recursively, enforced in
+  kin_fast_check + kin_audit_fast alike.
+v0.3->v0.4 2026-12-31: stupid-test sweep round 2.
+  [a] keyword VALUE shapes now coherence-checked:
+  required=list[str], properties/items=dict,
+  additionalProperties=bool, enum=list,
+  minimum/maximum=finite number, minLength/
+  maxLength=int>=0, type=str|list[str] subset.
+  kills: enum-as-string SUBSTRING match, required:
+  int CRASH, additionalProperties-as-schema silent
+  ignore, NaN minimum never firing, type-as-dict
+  crash. [b] _v2_validate refuses non-finite values
+  [kin domain is finite-only]. [c] depth cap 40 both
+  validators. [d] forbidden-builtin scan widened
+  call-head -> ALL name references [alias bypass
+  killed: verified writing {"pwned":true} through a
+  clean gate pre-fix]. [e] _v2_required degrades to
+  [] on malformed value [gate no longer crashes].
+  kin_audit_fast.kin validator ported to parity --
+  same shape rules, same depth cap, defensive
+  guards so audit never dies on incoherent staged
+  contracts.
+  to prove the loop before any synthesis-class ask.
